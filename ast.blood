@@ -1,0 +1,657 @@
+/// HL7 v2.x hierarchical AST (`Message -> Segment -> Field -> Repetition -> Component -> Subcomponent`),
+/// HL7 null/presence distinction (`""` empty vs `"\"\""` explicit delete), and 1-based Terser query paths
+/// (`PID-5.1`, `OBX[2]-5.1`, `PID-3(1).1`, `PID-3(2).4.2`).
+namespace hl7_v2
+
+/// HL7 v2.x three-state field/component presence semantics (§2.5.3–§2.5.4).
+@derive(Copy, Eq, Show)
+pub enum Hl7ValueState {
+    /// Absent / empty (`||`): value not transmitted; receiver leaves prior value unchanged.
+    Empty,
+    /// Explicit delete / HL7 null (`|""|`): receiver should clear/delete any prior stored value.
+    ExplicitNull,
+    /// Concrete non-empty value present.
+    Present,
+}
+
+/// Leaf HL7 v2.x subcomponent (`&`-delimited), preserving its raw wire text.
+@derive(Eq, Show)
+pub struct Subcomponent {
+    /// Raw wire string (unparsed HL7 escapes preserved for lossless serialization).
+    pub raw: str,
+}
+
+/// Construct a `Subcomponent` from raw wire text.
+@inline
+pub fn Subcomponent.new(raw: str) -> Subcomponent {
+    Subcomponent { raw: raw.clone() }
+}
+
+/// True iff the subcomponent is empty (`""`).
+@inline
+pub fn Subcomponent.is_empty(sc: Subcomponent) -> bool {
+    sc.raw.is_empty()
+}
+
+/// True iff the subcomponent carries the HL7 explicit-null / delete token (`"\"\""`).
+@inline
+pub fn Subcomponent.is_explicit_null(sc: Subcomponent) -> bool {
+    sc.raw == "\"\""
+}
+
+/// Classify `sc` as `Empty`, `ExplicitNull`, or `Present`.
+@inline
+pub fn Subcomponent.state(sc: Subcomponent) -> Hl7ValueState {
+    if sc.raw.is_empty() {
+        .Empty
+    } else if sc.raw == "\"\"" {
+        .ExplicitNull
+    } else {
+        .Present
+    }
+}
+
+/// Return the unescaped UTF-8 value of `sc` using `enc`.
+@inline
+pub fn Subcomponent.unescaped(sc: Subcomponent, enc: EncodingChars) -> str {
+    unescape_hl7(sc.raw, enc)
+}
+
+/// HL7 v2.x component (`^`-delimited), holding one or more `&`-delimited subcomponents.
+@derive(Eq, Show)
+pub struct Component {
+    /// Subcomponents in 0-based storage (addressed 1-based by HL7 paths).
+    pub subcomponents: Vec<Subcomponent>,
+}
+
+/// Construct a single-subcomponent `Component` from raw wire text.
+pub fn Component.from_raw(raw: str) -> Component {
+    let subs: Vec<Subcomponent> = Vec.with_capacity<Subcomponent>(1u64)
+    subs.push(Subcomponent { raw: raw.clone() })
+    Component { subcomponents: subs }
+}
+
+/// Construct an empty `Component`.
+@inline
+pub fn Component.empty() -> Component {
+    Component.from_raw("")
+}
+
+/// Borrow the 1-based subcomponent `idx` (`1..=len`), returning `.None` if `idx == 0` or out of bounds.
+pub fn Component.subcomponent(c: Component, idx_1based: u64) -> Option<view Subcomponent> {
+    if idx_1based == 0u64 { return .None }
+    c.subcomponents.get_view(idx_1based - 1u64)
+}
+
+/// Return the raw text of the first subcomponent (or `""` if empty).
+pub fn Component.first_raw(c: Component) -> str {
+    if c.subcomponents.get_view(0u64) is .Some(sc) {
+        sc.raw.clone()
+    } else {
+        ""
+    }
+}
+
+/// Return the unescaped text of the first subcomponent (or `""` if empty).
+@inline
+pub fn Component.first_unescaped(c: Component, enc: EncodingChars) -> str {
+    unescape_hl7(c.first_raw(), enc)
+}
+
+/// True iff `c` has no non-empty subcomponents.
+pub fn Component.is_empty(c: Component) -> bool {
+    if c.subcomponents.is_empty() { return true }
+    c.subcomponents.len() == 1u64 && c.subcomponents[0u64].raw.is_empty()
+}
+
+/// True iff `c` represents an explicit HL7 delete/null (`"\"\""`).
+pub fn Component.is_explicit_null(c: Component) -> bool {
+    c.subcomponents.len() == 1u64 && c.subcomponents[0u64].raw == "\"\""
+}
+
+/// Classify `c` as `Empty`, `ExplicitNull`, or `Present`.
+pub fn Component.state(c: Component) -> Hl7ValueState {
+    if c.is_empty() {
+        .Empty
+    } else if c.is_explicit_null() {
+        .ExplicitNull
+    } else {
+        .Present
+    }
+}
+
+/// HL7 v2.x field repetition (`~`-delimited), holding one or more `^`-delimited components.
+@derive(Eq, Show)
+pub struct Repetition {
+    /// Components in 0-based storage (addressed 1-based by HL7 paths).
+    pub components: Vec<Component>,
+}
+
+/// Construct a single-component `Repetition` from raw wire text.
+pub fn Repetition.from_raw(raw: str) -> Repetition {
+    let comps: Vec<Component> = Vec.with_capacity<Component>(1u64)
+    comps.push(Component.from_raw(raw))
+    Repetition { components: comps }
+}
+
+/// Construct an empty `Repetition`.
+@inline
+pub fn Repetition.empty() -> Repetition {
+    Repetition.from_raw("")
+}
+
+/// Borrow the 1-based component `idx` (`1..=len`), returning `.None` if `idx == 0` or out of bounds.
+pub fn Repetition.component(r: Repetition, idx_1based: u64) -> Option<view Component> {
+    if idx_1based == 0u64 { return .None }
+    r.components.get_view(idx_1based - 1u64)
+}
+
+/// Return the unescaped text of 1-based component `comp_1based` (first subcomponent), or `""` if absent.
+pub fn Repetition.component_unescaped(r: Repetition, comp_1based: u64, enc: EncodingChars) -> str {
+    if r.component(comp_1based) is .Some(c) {
+        c.first_unescaped(enc)
+    } else {
+        ""
+    }
+}
+
+/// Return the raw text of 1-based component `comp_1based` (first subcomponent), or `""` if absent.
+pub fn Repetition.component_raw(r: Repetition, comp_1based: u64) -> str {
+    if r.component(comp_1based) is .Some(c) {
+        c.first_raw()
+    } else {
+        ""
+    }
+}
+
+/// Return the unescaped text of 1-based `(comp_1based, sub_1based)`, or `""` if absent.
+pub fn Repetition.subcomponent_unescaped(r: Repetition, comp_1based: u64, sub_1based: u64, enc: EncodingChars) -> str {
+    if r.component(comp_1based) is .Some(c) {
+        if c.subcomponent(sub_1based) is .Some(sc) {
+            return sc.unescaped(enc)
+        }
+    }
+    ""
+}
+
+/// True iff `r` is empty (`""`).
+pub fn Repetition.is_empty(r: Repetition) -> bool {
+    if r.components.is_empty() { return true }
+    r.components.len() == 1u64 && r.components[0u64].is_empty()
+}
+
+/// True iff `r` is an explicit HL7 delete/null (`"\"\""`).
+pub fn Repetition.is_explicit_null(r: Repetition) -> bool {
+    r.components.len() == 1u64 && r.components[0u64].is_explicit_null()
+}
+
+/// Classify `r` as `Empty`, `ExplicitNull`, or `Present`.
+pub fn Repetition.state(r: Repetition) -> Hl7ValueState {
+    if r.is_empty() {
+        .Empty
+    } else if r.is_explicit_null() {
+        .ExplicitNull
+    } else {
+        .Present
+    }
+}
+
+/// HL7 v2.x field (`|`-delimited), holding one or more `~`-delimited repetitions.
+@derive(Eq, Show)
+pub struct Field {
+    /// Repetitions in 0-based storage (addressed 1-based by HL7 paths).
+    pub repetitions: Vec<Repetition>,
+}
+
+/// Construct a single-repetition `Field` from raw wire text.
+pub fn Field.from_raw(raw: str) -> Field {
+    let reps: Vec<Repetition> = Vec.with_capacity<Repetition>(1u64)
+    reps.push(Repetition.from_raw(raw))
+    Field { repetitions: reps }
+}
+
+/// Construct an empty `Field` (`""`).
+@inline
+pub fn Field.empty() -> Field {
+    Field.from_raw("")
+}
+
+/// Construct an explicit HL7 null/delete `Field` (`"\"\""`).
+@inline
+pub fn Field.explicit_null() -> Field {
+    Field.from_raw("\"\"")
+}
+
+/// Borrow the 1-based repetition `idx` (`1..=len`), returning `.None` if `idx == 0` or out of bounds.
+pub fn Field.repetition(f: Field, idx_1based: u64) -> Option<view Repetition> {
+    if idx_1based == 0u64 { return .None }
+    f.repetitions.get_view(idx_1based - 1u64)
+}
+
+/// True iff `f` is empty (`""`, absent value).
+pub fn Field.is_empty(f: Field) -> bool {
+    if f.repetitions.is_empty() { return true }
+    f.repetitions.len() == 1u64 && f.repetitions[0u64].is_empty()
+}
+
+/// True iff `f` carries the HL7 explicit delete/null value (`"\"\""`).
+pub fn Field.is_explicit_null(f: Field) -> bool {
+    f.repetitions.len() == 1u64 && f.repetitions[0u64].is_explicit_null()
+}
+
+/// Classify `f` as `Empty`, `ExplicitNull`, or `Present`.
+pub fn Field.state(f: Field) -> Hl7ValueState {
+    if f.is_empty() {
+        .Empty
+    } else if f.is_explicit_null() {
+        .ExplicitNull
+    } else {
+        .Present
+    }
+}
+
+/// Return the raw text of repetition 1, component 1, subcomponent 1 (or `""` if empty).
+pub fn Field.first_raw(f: Field) -> str {
+    if f.repetitions.get_view(0u64) is .Some(r) {
+        r.component_raw(1u64)
+    } else {
+        ""
+    }
+}
+
+/// Return the unescaped text of repetition 1, component 1, subcomponent 1 (or `""` if empty).
+@inline
+pub fn Field.first_unescaped(f: Field, enc: EncodingChars) -> str {
+    unescape_hl7(f.first_raw(), enc)
+}
+
+/// Return the unescaped text of repetition 1, 1-based component `comp_1based` (subcomponent 1).
+pub fn Field.component_unescaped(f: Field, comp_1based: u64, enc: EncodingChars) -> str {
+    if f.repetitions.get_view(0u64) is .Some(r) {
+        r.component_unescaped(comp_1based, enc)
+    } else {
+        ""
+    }
+}
+
+/// True iff `f` holds a single scalar leaf (1 repetition, 1 component, 1 subcomponent).
+pub fn Field.is_scalar(f: Field) -> bool {
+    if f.repetitions.len() != 1u64 { return false }
+    let r: view Repetition = f.repetitions[0u64]
+    if r.components.len() != 1u64 { return false }
+    r.components[0u64].subcomponents.len() == 1u64
+}
+
+/// HL7 v2.x segment (3-byte ASCII segment ID + 1-based HL7 fields stored at `fields[idx - 1]`).
+///
+/// For `MSH`, `FHS`, and `BHS`, `fields[0]` is `SEG-1` (the literal field separator `|`) and
+/// `fields[1]` is `SEG-2` (the literal encoding characters `^~\&` or `^~\&#`), so field indices
+/// are uniformly 1-based across all HL7 segments (`MSH-9` is `fields[8]`, `PID-5` is `fields[4]`).
+@derive(Eq, Show)
+pub struct Segment {
+    /// 3-byte ASCII segment identifier (e.g. `['M','S','H']`, `['P','I','D']`, `['O','B','X']`).
+    pub id: [u8; 3],
+    /// HL7 fields in 0-based storage (`SEG-N` is at index `N - 1`).
+    pub fields: Vec<Field>,
+}
+
+/// Format the 3-byte segment identifier as a `str` (e.g. `"MSH"`, `"PID"`, `"OBX"`).
+pub fn Segment.id_str(seg: Segment) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64)
+    out.push_byte(seg.id[0u64])
+    out.push_byte(seg.id[1u64])
+    out.push_byte(seg.id[2u64])
+    out.to_str() ?? ""
+}
+
+/// Zero-allocation comparison of `seg.id` against a 3-character segment name `name`.
+pub fn Segment.is_id(seg: Segment, name: str) -> bool {
+    let b: [u8] = name
+    b.len() == 3u64 && b[0u64] == seg.id[0u64] && b[1u64] == seg.id[1u64] && b[2u64] == seg.id[2u64]
+}
+
+/// True iff `seg` is an encoding-declaring header (`MSH`, `FHS`, or `BHS`).
+@inline
+pub fn Segment.is_encoding_header(seg: Segment) -> bool {
+    is_encoding_header_id(seg.id)
+}
+
+/// Borrow the 1-based field `field_1based` (`1..=len`), returning `.None` if `0` or out of bounds.
+pub fn Segment.field(seg: Segment, field_1based: u64) -> Option<view Field> {
+    if field_1based == 0u64 { return .None }
+    seg.fields.get_view(field_1based - 1u64)
+}
+
+/// Return the raw wire serialization of 1-based field `field_1based`, or `""` if out of bounds.
+pub fn Segment.field_raw(seg: Segment, field_1based: u64, enc: EncodingChars) -> str {
+    if seg.field(field_1based) is .Some(f) {
+        if seg.is_encoding_header() && (field_1based == 1u64 || field_1based == 2u64) {
+            return f.first_raw()
+        }
+        format_field(f, enc)
+    } else {
+        ""
+    }
+}
+
+/// Return the unescaped text of 1-based field `field_1based` (rep 1, comp 1, sub 1), or `""` if absent.
+/// Never unescapes `MSH-1`/`MSH-2`/`FHS-1`/`FHS-2`/`BHS-1`/`BHS-2`.
+pub fn Segment.field_unescaped(seg: Segment, field_1based: u64, enc: EncodingChars) -> str {
+    if seg.field(field_1based) is .Some(f) {
+        if seg.is_encoding_header() && (field_1based == 1u64 || field_1based == 2u64) {
+            return f.first_raw()
+        }
+        f.first_unescaped(enc)
+    } else {
+        ""
+    }
+}
+
+/// Return the three-state HL7 presence (`Empty`, `ExplicitNull`, `Present`) of 1-based `field_1based`.
+pub fn Segment.field_state(seg: Segment, field_1based: u64) -> Hl7ValueState {
+    if seg.field(field_1based) is .Some(f) {
+        f.state()
+    } else {
+        .Empty
+    }
+}
+
+/// Parsed HL7 v2.x clinical message holding its dynamic `EncodingChars` and ordered `Segment`s.
+@derive(Eq, Show)
+pub struct Message {
+    /// Dynamic delimiter characters declared by the opening header segment.
+    pub encoding: EncodingChars,
+    /// Ordered HL7 segments (`MSH`, `PID`, `PV1`, `OBR`, `OBX`, ...).
+    pub segments: Vec<Segment>,
+}
+
+/// Borrow the first segment matching `seg_id` (e.g. `"MSH"`, `"PID"`, `"PV1"`).
+pub fn Message.segment(msg: Message, seg_id: str) -> Option<view Segment> {
+    msg.segment_nth(seg_id, 1u64)
+}
+
+/// Borrow the 1-based `nth` occurrence of `seg_id` (e.g. `msg.segment_nth("OBX", 2)` for `OBX[2]`).
+pub fn Message.segment_nth(msg: Message, seg_id: str, nth_1based: u64) -> Option<view Segment> {
+    if nth_1based == 0u64 { return .None }
+    let seen: u64 = 0u64
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            if seg.is_id(seg_id) {
+                seen += 1u64
+                if seen == nth_1based {
+                    return msg.segments.get_view(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Count how many segments in `msg` have identifier `seg_id`.
+pub fn Message.segment_count(msg: Message, seg_id: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            if seg.is_id(seg_id) {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Clone and return all segments matching `seg_id` in message order.
+pub fn Message.segments_by_id(msg: Message, seg_id: str) -> Vec<Segment> {
+    let out: Vec<Segment> = Vec.new<Segment>()
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            if seg.is_id(seg_id) {
+                out.push(seg.to_owned())
+            }
+        }
+    }
+    out
+}
+
+// --- 1-Based HL7 Query Path (`SEG[seg_idx]-field(rep).comp.subcomp`) ---
+
+/// Parsed 1-based HL7 query path (`SEG[seg_idx]-field(rep).comp.subcomp`).
+@derive(Eq, Show)
+pub struct QueryPath {
+    /// 3-byte ASCII segment ID (e.g. `PID`, `OBX`, `MSH`).
+    pub segment_id: [u8; 3],
+    /// 1-based segment occurrence index (`SEG[2]` -> `2`, default `1`).
+    pub segment_index: u64,
+    /// 1-based HL7 field number (`PID-5` -> `5`).
+    pub field: u64,
+    /// Optional 1-based repetition index (`PID-3(2)` -> `.Some(2)`).
+    pub repetition: Option<u64>,
+    /// Optional 1-based component index (`PID-5.1` -> `.Some(1)`).
+    pub component: Option<u64>,
+    /// Optional 1-based subcomponent index (`PID-3(1).4.2` -> `.Some(2)`).
+    pub subcomponent: Option<u64>,
+}
+
+priv fn parse_pos_u64_at(bytes: [u8], start_pos: u64) -> (u64, u64) fails { Hl7Error } {
+    let n: u64 = bytes.len()
+    let pos: u64 = start_pos
+    let start: u64 = pos
+    if pos >= n || bytes[pos] < 48u8 || bytes[pos] > 57u8 {
+        fail .InvalidQueryPath { at: pos }
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while pos < n && bytes[pos] >= 48u8 && bytes[pos] <= 57u8 {
+        digits += 1u64
+        if digits > 9u64 { fail .InvalidQueryPath { at: start } }
+        val = val * 10u64 + (bytes[pos] - 48u8).to_u64()
+        pos += 1u64
+    }
+    if val == 0u64 {
+        fail .InvalidQueryPath { at: start }
+    }
+    (val, pos)
+}
+
+/// Parse a 1-based HL7 query path such as `"PID-5.1"`, `"OBX[2]-5.1"`, `"PID-3(1).1"`, or `"PID-3(2).4.2"`.
+/// All numeric indices are strictly 1-based (`0` is rejected with `Hl7Error.InvalidQueryPath`).
+pub fn parse_query_path(path: str) -> QueryPath fails { Hl7Error } {
+    let bytes: [u8] = path
+    let n: u64 = bytes.len()
+    if n < 5u64 { fail .InvalidQueryPath { at: 0u64 } }
+
+    let id: [u8; 3] = [bytes[0u64], bytes[1u64], bytes[2u64]]
+    if !is_valid_segment_id(id) {
+        fail .InvalidQueryPath { at: 0u64 }
+    }
+
+    let pos: u64 = 3u64
+    let seg_idx: u64 = 1u64
+
+    // Optional `[seg_idx]`
+    if pos < n && bytes[pos] == 91u8 {
+        pos += 1u64
+        let (idx_val, next_pos): (u64, u64) = parse_pos_u64_at(bytes, pos)?
+        seg_idx = idx_val
+        pos = next_pos
+        if pos >= n || bytes[pos] != 93u8 {
+            fail .InvalidQueryPath { at: pos }
+        }
+        pos += 1u64
+    }
+
+    // Mandatory `-field`
+    if pos >= n || bytes[pos] != 45u8 {
+        fail .InvalidQueryPath { at: pos }
+    }
+    pos += 1u64
+    let (field_num, pos_after_field): (u64, u64) = parse_pos_u64_at(bytes, pos)?
+    pos = pos_after_field
+
+    // Optional `(rep)`
+    let repetition: Option<u64> = .None
+    if pos < n && bytes[pos] == 40u8 {
+        pos += 1u64
+        let (rep_val, next_pos): (u64, u64) = parse_pos_u64_at(bytes, pos)?
+        repetition = .Some(rep_val)
+        pos = next_pos
+        if pos >= n || bytes[pos] != 41u8 {
+            fail .InvalidQueryPath { at: pos }
+        }
+        pos += 1u64
+    }
+
+    // Optional `.comp`
+    let component: Option<u64> = .None
+    let subcomponent: Option<u64> = .None
+    if pos < n && bytes[pos] == 46u8 {
+        pos += 1u64
+        let (comp_val, next_pos): (u64, u64) = parse_pos_u64_at(bytes, pos)?
+        component = .Some(comp_val)
+        pos = next_pos
+
+        // Optional `.subcomp`
+        if pos < n && bytes[pos] == 46u8 {
+            pos += 1u64
+            let (sub_val, final_pos): (u64, u64) = parse_pos_u64_at(bytes, pos)?
+            subcomponent = .Some(sub_val)
+            pos = final_pos
+        }
+    }
+
+    if pos != n {
+        fail .InvalidQueryPath { at: pos }
+    }
+
+    QueryPath {
+        segment_id: id,
+        segment_index: seg_idx,
+        field: field_num,
+        repetition,
+        component,
+        subcomponent,
+    }
+}
+
+priv fn find_segment_by_id_bytes(msg: Message, target_id: [u8; 3], nth_1based: u64) -> Option<view Segment> {
+    if nth_1based == 0u64 { return .None }
+    let seen: u64 = 0u64
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            if seg.id[0u64] == target_id[0u64]
+                && seg.id[1u64] == target_id[1u64]
+                && seg.id[2u64] == target_id[2u64]
+            {
+                seen += 1u64
+                if seen == nth_1based {
+                    return msg.segments.get_view(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Evaluate a 1-based HL7 query path against `msg`, returning the raw (wire) value without unescaping.
+/// Returns `.None` if the addressed segment, field, repetition, component, or subcomponent does not exist.
+pub fn Message.get_path_raw(msg: Message, path: str) -> Option<str> fails { Hl7Error } {
+    let q: QueryPath = parse_query_path(path)?
+    let .Some(seg) = find_segment_by_id_bytes(msg, q.segment_id, q.segment_index) else { return .None }
+    let .Some(f) = seg.field(q.field) else { return .None }
+
+    let is_hdr_enc: bool = seg.is_encoding_header() && (q.field == 1u64 || q.field == 2u64)
+    if is_hdr_enc {
+        if q.repetition is .Some(rv) && rv != 1u64 { return .None }
+        if q.component is .Some(cv) && cv != 1u64 { return .None }
+        if q.subcomponent is .Some(sv) && sv != 1u64 { return .None }
+        return .Some(f.first_raw())
+    }
+
+    if q.repetition.is_none() && q.component.is_none() && q.subcomponent.is_none() {
+        return .Some(format_field(f, msg.encoding))
+    }
+
+    let rep_idx: u64 = q.repetition ?? 1u64
+    let .Some(rep) = f.repetition(rep_idx) else { return .None }
+
+    if q.component.is_none() && q.subcomponent.is_none() {
+        return .Some(format_repetition(rep, msg.encoding))
+    }
+
+    let comp_idx: u64 = q.component ?? 1u64
+    let .Some(comp) = rep.component(comp_idx) else { return .None }
+
+    if q.subcomponent.is_none() {
+        return .Some(format_component(comp, msg.encoding))
+    }
+
+    let sub_idx: u64 = q.subcomponent ?? 1u64
+    let .Some(sub) = comp.subcomponent(sub_idx) else { return .None }
+    .Some(sub.raw.clone())
+}
+
+/// Evaluate a 1-based HL7 query path against `msg` (e.g. `"PID-5.1"`, `"OBX[2]-5.1"`, `"PID-3(1).1"`).
+/// Automatically unescapes scalar leaves using `msg.encoding` (never unescaping `MSH-1`/`MSH-2`/`FHS-1`/`FHS-2`/`BHS-1`/`BHS-2`),
+/// while preserving composite delimiters when querying an entire composite field or repetition.
+pub fn Message.get_path(msg: Message, path: str) -> Option<str> fails { Hl7Error } {
+    let q: QueryPath = parse_query_path(path)?
+    let .Some(seg) = find_segment_by_id_bytes(msg, q.segment_id, q.segment_index) else { return .None }
+    let .Some(f) = seg.field(q.field) else { return .None }
+
+    let is_hdr_enc: bool = seg.is_encoding_header() && (q.field == 1u64 || q.field == 2u64)
+    if is_hdr_enc {
+        if q.repetition is .Some(rv) && rv != 1u64 { return .None }
+        if q.component is .Some(cv) && cv != 1u64 { return .None }
+        if q.subcomponent is .Some(sv) && sv != 1u64 { return .None }
+        return .Some(f.first_raw())
+    }
+
+    if q.repetition.is_none() && q.component.is_none() && q.subcomponent.is_none() {
+        if f.is_scalar() {
+            return .Some(f.first_unescaped(msg.encoding))
+        }
+        return .Some(format_field(f, msg.encoding))
+    }
+
+    let rep_idx: u64 = q.repetition ?? 1u64
+    let .Some(rep) = f.repetition(rep_idx) else { return .None }
+
+    if q.component.is_none() && q.subcomponent.is_none() {
+        if rep.components.len() == 1u64 && rep.components[0u64].subcomponents.len() == 1u64 {
+            return .Some(rep.components[0u64].first_unescaped(msg.encoding))
+        }
+        return .Some(format_repetition(rep, msg.encoding))
+    }
+
+    let comp_idx: u64 = q.component ?? 1u64
+    let .Some(comp) = rep.component(comp_idx) else { return .None }
+
+    if q.subcomponent.is_none() {
+        if comp.subcomponents.len() == 1u64 {
+            return .Some(comp.first_unescaped(msg.encoding))
+        }
+        return .Some(format_component(comp, msg.encoding))
+    }
+
+    let sub_idx: u64 = q.subcomponent ?? 1u64
+    let .Some(sub) = comp.subcomponent(sub_idx) else { return .None }
+    .Some(sub.unescaped(msg.encoding))
+}
+
+/// Evaluate the HL7 three-state presence (`Empty`, `ExplicitNull`, `Present`) at `path`.
+/// Returns `.None` if the segment or index is absent from `msg`.
+pub fn Message.get_path_state(msg: Message, path: str) -> Option<Hl7ValueState> fails { Hl7Error } {
+    let raw_opt: Option<str> = msg.get_path_raw(path)?
+    match raw_opt {
+        .None => .None,
+        .Some(raw) => {
+            if raw.is_empty() {
+                .Some(.Empty)
+            } else if raw == "\"\"" {
+                .Some(.ExplicitNull)
+            } else {
+                .Some(.Present)
+            }
+        },
+    }
+}

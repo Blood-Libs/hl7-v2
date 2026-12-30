@@ -1,0 +1,467 @@
+/// Real-world clinical HL7 v2.x message tests (`ADT^A01`, `ORU^R01`, `ORM^O01`, `FHS`/`BHS`/`BTS`/`FTS` batch),
+/// query paths, empty vs explicit-null (`""`), custom delimiters, automatic ACK generation (`AA`/`AE`/`AR`/`CA`),
+/// fluent `MessageBuilder`, and RFC 8259 JSON bridge validation via `std.json`.
+namespace hl7_v2
+
+// --- Real-World ADT^A01 Patient Admission ---
+
+test "clinical ADT^A01: full admission with repeating PID-3/PID-5, XAD, XTN, PV1, AL1, DG1, null vs empty" {
+    let wire: str = "MSH|^~\\&|ADT_APP|ST_JUDE|EMR_CORE|ST_JUDE|20261230091500-0500||ADT^A01^ADT_A01|ADT-2026-0001|P|2.5.1\r"
+    wire.push("EVN|A01|20261230091500-0500\r")
+    wire.push("PID|1||MRN-88412^^^ST_JUDE&2.16.840.1.113883.19&ISO^MR~999-11-2222^^^SSA^SS||DOE^JANE^MARIE^^MS^^L~SMITH^JANIE^^^^^A|\"\"|19850412|F||2106-3|742 EVERGREEN TER^APT 4B^SPRINGFIELD^IL^62704^USA^H||(555)555-0142^PRN^PH^jane@example.org|(555)555-0199^WPN^PH|EN|M||ACC-7712|999-11-2222\r")
+    wire.push("PV1|1|I|ICU^402^B^ST_JUDE^^^^4|E|||1234567890^HOUSE^GREGORY^M^^DR^MD^NPI|||MED||||1|||1234567890^HOUSE^GREGORY||V-2026-551|||||||||||||||||||||||||20261230091000-0500\r")
+    wire.push("AL1|1|DA|70618^Penicillin^SCT|SV|Anaphylaxis|20150601\r")
+    wire.push("DG1|1|I10|J18.9^Pneumonia, unspecified organism^I10||20261230091500|A\r")
+
+    let msg: Message = parse_hl7(wire)?
+    assert msg.segments.len() == 6u64
+    assert format_hl7(msg, .Cr) == wire
+
+    // MSH typed accessor
+    let msh: MshSegment = msg.msh()?
+    assert msh.sending_application == "ADT_APP"
+    assert msh.sending_facility == "ST_JUDE"
+    assert msh.receiving_application == "EMR_CORE"
+    assert msh.message_type.message_code == "ADT"
+    assert msh.message_type.trigger_event == "A01"
+    assert msh.message_type.message_structure == "ADT_A01"
+    assert msh.message_control_id == "ADT-2026-0001"
+    assert msh.processing_id == "P"
+    assert msh.version_id == "2.5.1"
+    assert msh.timestamp.is_some()
+
+    // PID typed accessor (repeating IDs, repeating names, XAD, XTN, DOB)
+    let .Some(pid) = msg.pid() else { assert false; return }
+    assert pid.set_id == "1"
+    assert pid.patient_id_list.len() == 2u64
+    assert pid.patient_id_list[0u64].id_number == "MRN-88412"
+    assert pid.patient_id_list[0u64].assigning_authority == "ST_JUDE"
+    assert pid.patient_id_list[0u64].identifier_type_code == "MR"
+    assert pid.patient_id_list[1u64].id_number == "999-11-2222"
+    assert pid.patient_id_list[1u64].identifier_type_code == "SS"
+
+    assert pid.patient_names.len() == 2u64
+    assert pid.patient_names[0u64].family_name == "DOE"
+    assert pid.patient_names[0u64].given_name == "JANE"
+    assert pid.patient_names[0u64].middle_name == "MARIE"
+    assert pid.patient_names[0u64].prefix == "MS"
+    assert pid.patient_names[0u64].name_type_code == "L"
+    assert pid.patient_names[1u64].family_name == "SMITH"
+    assert pid.patient_names[1u64].given_name == "JANIE"
+    assert pid.patient_names[1u64].name_type_code == "A"
+
+    assert pid.date_of_birth_raw == "19850412"
+    if pid.date_of_birth is .Some(dob) {
+        assert dob.year == 1985u16 && dob.month == .Some(4u8) && dob.day == .Some(12u8)
+    } else {
+        assert false
+    }
+    assert pid.administrative_sex == "F"
+    assert pid.addresses.len() == 1u64
+    assert pid.addresses[0u64].street_address == "742 EVERGREEN TER"
+    assert pid.addresses[0u64].other_designation == "APT 4B"
+    assert pid.addresses[0u64].city == "SPRINGFIELD"
+    assert pid.addresses[0u64].state_or_province == "IL"
+    assert pid.addresses[0u64].zip_or_postal_code == "62704"
+    assert pid.phone_home.len() == 1u64
+    assert pid.phone_home[0u64].telephone_number == "(555)555-0142"
+    assert pid.phone_home[0u64].email == "jane@example.org"
+    assert pid.phone_business.len() == 1u64
+    assert pid.phone_business[0u64].telephone_number == "(555)555-0199"
+
+    // Empty `||` (PID-4) vs Explicit HL7 Delete/Null `|""|` (PID-6)
+    assert msg.get_path_state("PID-4")? == .Some(.Empty)
+    assert msg.get_path_state("PID-6")? == .Some(.ExplicitNull)
+    assert msg.get_path_state("PID-8")? == .Some(.Present)
+    assert msg.get_path_state("PID-99")? == .None
+
+    // PV1 typed accessor
+    let .Some(pv1) = msg.pv1() else { assert false; return }
+    assert pv1.patient_class == "I"
+    assert pv1.assigned_location.point_of_care == "ICU"
+    assert pv1.assigned_location.room == "402"
+    assert pv1.assigned_location.bed == "B"
+    assert pv1.assigned_location.facility == "ST_JUDE"
+    assert pv1.assigned_location.floor == "4"
+    assert pv1.attending_doctor.len() == 1u64
+    assert pv1.attending_doctor[0u64].id_number == "1234567890"
+    assert pv1.attending_doctor[0u64].family_name == "HOUSE"
+    assert pv1.attending_doctor[0u64].given_name == "GREGORY"
+    assert pv1.visit_number == "V-2026-551"
+    assert pv1.admit_datetime.is_some()
+
+    // Ergonomic 1-based query paths (including repetitions & subcomponents)
+    assert msg.get_path("MSH-1")? == .Some("|")
+    assert msg.get_path("MSH-2")? == .Some("^~\\&")
+    assert msg.get_path("MSH-9.1")? == .Some("ADT")
+    assert msg.get_path("MSH-9.2")? == .Some("A01")
+    assert msg.get_path("PID-5.1")? == .Some("DOE")
+    assert msg.get_path("PID-5.2")? == .Some("JANE")
+    assert msg.get_path("PID-5(2).1")? == .Some("SMITH")
+    assert msg.get_path("PID-3(1).1")? == .Some("MRN-88412")
+    assert msg.get_path("PID-3(1).4.1")? == .Some("ST_JUDE")
+    assert msg.get_path("PID-3(1).4.2")? == .Some("2.16.840.1.113883.19")
+    assert msg.get_path("PID-3(1).4.3")? == .Some("ISO")
+    assert msg.get_path("PID-3(2).1")? == .Some("999-11-2222")
+    assert msg.get_path("PID-3(2).5")? == .Some("SS")
+    assert msg.get_path("AL1-3.2")? == .Some("Penicillin")
+    assert msg.get_path("DG1-3.1")? == .Some("J18.9")
+
+    // Invalid 0-based query paths must fail
+    assert (try msg.get_path("PID-0")).is_err()
+    assert (try msg.get_path("PID[0]-5")).is_err()
+    assert (try msg.get_path("PID-3(0).1")).is_err()
+    assert (try msg.get_path("PID-5.0")).is_err()
+    assert (try msg.get_path("PID-5.1.0")).is_err()
+}
+
+// --- Real-World ORU^R01 Lab Results with Multiple OBX, NTE, and Escapes ---
+
+test "clinical ORU^R01: multiple OBX, NTE, HL7 escapes, OBX[2]-5.1 query path" {
+    let wire: str = "MSH|^~\\&|LAB_LIS|CENTRAL_LAB|EMR|ST_JUDE|20261230153010||ORU^R01^ORU_R01|LAB-9001|P|2.5.1\r"
+    wire.push("PID|1||MRN-88412^^^ST_JUDE^MR||DOE^JANE\r")
+    wire.push("OBR|1|PLACER-100|FILLER-200|58410-2^CBC Panel^LN||20261230140000|20261230143000|||||||||1234567890^HOUSE^GREGORY|||||||||F\r")
+    wire.push("OBX|1|NM|718-7^Hemoglobin^LN||13.8|g/dL|12.0-16.0|N|||F|||20261230152000\r")
+    wire.push("OBX|2|NM|6690-2^Leukocytes^LN||18.4|10*3/uL|4.5-11.0|HH~A|||F|||20261230152000\r")
+    wire.push("OBX|3|TX|48767-8^Annotation Comment^LN||Ratio A\\F\\B \\S\\ \\H\\Critical\\N\\\\.br\\Verify specimen\\X0D0A\\Signed||||||F\r")
+    wire.push("NTE|1|L|Repeat draw recommended\\F\\urgent\r")
+
+    let msg: Message = parse_hl7(wire)?
+    assert format_hl7(msg, .Cr) == wire
+
+    let obrs: Vec<ObrSegment> = msg.obrs()
+    assert obrs.len() == 1u64
+    assert obrs[0u64].placer_order_number == "PLACER-100"
+    assert obrs[0u64].filler_order_number == "FILLER-200"
+    assert obrs[0u64].universal_service_id.identifier == "58410-2"
+    assert obrs[0u64].universal_service_id.text == "CBC Panel"
+    assert obrs[0u64].universal_service_id.coding_system == "LN"
+    assert obrs[0u64].result_status == "F"
+    assert obrs[0u64].observation_datetime.is_some()
+
+    let obxs: Vec<ObxSegment> = msg.obxs()
+    assert obxs.len() == 3u64
+    assert obxs[0u64].value_type == "NM"
+    assert obxs[0u64].observation_id.identifier == "718-7"
+    assert obxs[0u64].value == "13.8"
+    assert obxs[0u64].units.identifier == "g/dL"
+    assert obxs[0u64].reference_range == "12.0-16.0"
+    assert obxs[0u64].abnormal_flags == ["N"]
+    assert obxs[0u64].result_status == "F"
+
+    assert obxs[1u64].observation_id.identifier == "6690-2"
+    assert obxs[1u64].value == "18.4"
+    assert obxs[1u64].abnormal_flags.len() == 2u64
+    assert obxs[1u64].abnormal_flags[0u64] == "HH"
+    assert obxs[1u64].abnormal_flags[1u64] == "A"
+
+    // Escapes decoded in OBX-3 and query paths
+    let expected_note: str = "Ratio A|B ^ Critical\nVerify specimen\r\nSigned"
+    assert obxs[2u64].value == expected_note
+    assert msg.get_path("OBX[2]-5.1")? == .Some("18.4")
+    assert msg.get_path("OBX[3]-5")? == .Some(expected_note)
+    assert msg.get_path_raw("OBX[3]-5")? == .Some("Ratio A\\F\\B \\S\\ \\H\\Critical\\N\\\\.br\\Verify specimen\\X0D0A\\Signed")
+    assert msg.get_path("NTE-3")? == .Some("Repeat draw recommended|urgent")
+    assert msg.get_path("OBX[4]-5")? == .None
+}
+
+// --- Real-World ORM^O01 Order Message ---
+
+test "clinical ORM^O01: lab order message with ORC and OBR" {
+    let wire: str = "MSH|^~\\&|CPOE|HOSP_A|LAB_LIS|HOSP_A|20261230100000||ORM^O01|ORD-501|P|2.3.1\n"
+    wire.push("PID|1||55001^^^HOSP_A^MR||GARCIA^MARCO||19900115|M\n")
+    wire.push("PV1|1|O|CLINIC^101^1\n")
+    wire.push("ORC|NW|ORD-501-A|||||^^^20261230100000^^R||20261230100000|||98765^SILVA^MARIA\n")
+    wire.push("OBR|1|ORD-501-A||24323-8^Comprehensive Metabolic Panel^LN|R|20261230100000\n")
+
+    // Lenient mode accepts LF terminators; strict mode rejects LF
+    let msg: Message = parse_hl7(wire)?
+    assert (try parse_hl7_with(wire, ParseOptions.strict())).is_err()
+
+    assert msg.msh()?.message_type.message_code == "ORM"
+    assert msg.msh()?.message_type.trigger_event == "O01"
+    assert msg.get_path("ORC-1")? == .Some("NW")
+    assert msg.get_path("ORC-2")? == .Some("ORD-501-A")
+    assert msg.get_path("OBR-4.1")? == .Some("24323-8")
+    assert msg.get_path("OBR-4.2")? == .Some("Comprehensive Metabolic Panel")
+    assert msg.get_path("PID-5.1")? == .Some("GARCIA")
+}
+
+// --- HL7 Batch (FHS / BHS / BTS / FTS) ---
+
+test "batch FHS/BHS/BTS/FTS: special header rules, structured split, and BTS count check" {
+    let batch_wire: str = "FHS|^~\\&|SEND_SYS|FAC1|RECV_SYS|FAC2|20261230120000||FILE-01\r"
+    batch_wire.push("BHS|^~\\&|SEND_SYS|FAC1|RECV_SYS|FAC2|20261230120000||BATCH-01\r")
+    batch_wire.push("MSH|^~\\&|SEND_SYS|FAC1|RECV_SYS|FAC2|20261230120001||ADT^A01|BMSG-1|P|2.5.1\r")
+    batch_wire.push("PID|1||P001||DOE^ALICE\r")
+    batch_wire.push("MSH#^~\\&#SEND_SYS#FAC1#RECV_SYS#FAC2#20261230120002##ORU^R01#BMSG-2#P#2.8\r")
+    batch_wire.push("PID#1##P002##SMITH^BOB\r")
+    batch_wire.push("BTS|2|Batch complete\r")
+    batch_wire.push("FTS|1\r")
+
+    // Flat parse preserves FHS-1/2, BHS-1/2, and mixed-delimiter MSH lossless round-trip
+    let flat: Message = parse_hl7(batch_wire)?
+    assert flat.get_path("FHS-1")? == .Some("|")
+    assert flat.get_path("FHS-2")? == .Some("^~\\&")
+    assert flat.get_path("BHS-1")? == .Some("|")
+    assert flat.get_path("BHS-2")? == .Some("^~\\&")
+    assert format_hl7(flat, .Cr) == batch_wire
+
+    // Structured batch split
+    let batch: Hl7Batch = parse_hl7_batch(batch_wire)?
+    assert batch.fhs.is_some()
+    assert batch.bhs.is_some()
+    assert batch.bts.is_some()
+    assert batch.fts.is_some()
+    assert batch.messages.len() == 2u64
+    assert batch.messages[0u64].get_path("MSH-10")? == .Some("BMSG-1")
+    assert batch.messages[0u64].get_path("PID-5.1")? == .Some("DOE")
+    assert batch.messages[1u64].encoding.field == 35u8
+    assert batch.messages[1u64].get_path("MSH-10")? == .Some("BMSG-2")
+    assert batch.messages[1u64].get_path("PID-5.1")? == .Some("SMITH")
+
+    // BTS count mismatch rejected
+    let bad_batch: str = "BHS|^~\\&|A|B|C|D\rMSH|^~\\&|A|B|C|D|2026||ADT^A01|M1|P|2.5.1\rBTS|5\r"
+    assert (try parse_hl7_batch(bad_batch)).is_err()
+}
+
+// --- Custom Delimiters Full Round-Trip ---
+
+test "custom delimiters: MSH#^~\\& full message parse, query paths, and ACK preservation" {
+    let wire: str = "MSH#^~\\&#CLINIC_A#FAC_X#LAB_B#FAC_Y#20261230110000##ORU^R01#CUST-77#P#2.5.1\rPID#1##ID100^1^M11^CLINIC_A^MR##PEREIRA^CARLOS\rOBX#1#NM#GLU^Glucose##95#mg/dL#70-99#N###F\r"
+    let msg: Message = parse_hl7(wire)?
+    assert msg.encoding.field == 35u8
+    assert msg.get_path("MSH-1")? == .Some("#")
+    assert msg.get_path("MSH-2")? == .Some("^~\\&")
+    assert msg.get_path("PID-5.1")? == .Some("PEREIRA")
+    assert msg.get_path("PID-5.2")? == .Some("CARLOS")
+    assert msg.get_path("OBX-5")? == .Some("95")
+    assert format_hl7(msg, .Cr) == wire
+
+    // ACK preserves custom `#` field delimiter!
+    let ack: Message = build_ack(msg, .AA, "ACK-CUST-77", "20261230110001", .None)?
+    assert ack.encoding.field == 35u8
+    let ack_wire: str = format_hl7(ack, .Cr)
+    assert ack_wire.starts_with("MSH#^~\\&#LAB_B#FAC_Y#CLINIC_A#FAC_X#20261230110001##ACK^R01^ACK#ACK-CUST-77#P#2.5.1\rMSA#AA#CUST-77\r")
+}
+
+// --- Automatic ACK Generator (AA, AE, AR, CA, Custom ERR) ---
+
+test "ack generator: AA, AE, AR, CA, field swaps, and structured ERR segment" {
+    let incoming: Message = parse_hl7(
+        "MSH|^~\\&|SEND_APP|SEND_FAC|RECV_APP|RECV_FAC|20261230120000||ADT^A01^ADT_A01|CTRL-123|P|2.5.1\rPID|1||999||DOE^JOHN\r",
+    )?
+
+    // AA (Accept — no ERR segment)
+    let aa: Message = build_ack(incoming, .AA, "ACK-001", "20261230120001", .Some("Accepted"))?
+    let aa_msh: MshSegment = aa.msh()?
+    assert aa_msh.sending_application == "RECV_APP"
+    assert aa_msh.sending_facility == "RECV_FAC"
+    assert aa_msh.receiving_application == "SEND_APP"
+    assert aa_msh.receiving_facility == "SEND_FAC"
+    assert aa_msh.message_type.message_code == "ACK"
+    assert aa_msh.message_type.trigger_event == "A01"
+    assert aa_msh.message_type.message_structure == "ACK"
+    assert aa_msh.message_control_id == "ACK-001"
+    assert aa_msh.processing_id == "P"
+    assert aa_msh.version_id == "2.5.1"
+    let .Some(aa_msa) = aa.msa() else { assert false; return }
+    assert aa_msa.ack_code == .Some(.AA)
+    assert aa_msa.message_control_id == "CTRL-123"
+    assert aa_msa.text_message == "Accepted"
+    assert aa.errs().is_empty()
+
+    // AE (Error — auto-emits ERR segment with HL7 Table 0357 code 207)
+    let ae: Message = build_ack(incoming, .AE, "ACK-002", "20261230120002", .Some("Database timeout | retry"))?
+    let .Some(ae_msa) = ae.msa() else { assert false; return }
+    assert ae_msa.ack_code == .Some(.AE)
+    assert ae_msa.text_message == "Database timeout | retry"
+    let ae_errs: Vec<ErrSegment> = ae.errs()
+    assert ae_errs.len() == 1u64
+    assert ae_errs[0u64].hl7_error_code.identifier == "207"
+    assert ae_errs[0u64].hl7_error_code.coding_system == "HL70357"
+    assert ae_errs[0u64].severity == "E"
+    assert ae_errs[0u64].user_message == "Database timeout | retry"
+
+    // AR (Reject — with custom AckErrorDetail & MLLP round-trip)
+    let detail: AckErrorDetail = AckErrorDetail {
+        error_location: "PID^1^3",
+        hl7_error_code: "101",
+        hl7_error_text: "Required field missing",
+        severity: "E",
+        diagnostic_info: "PID-3 MRN invalid",
+        user_message: "Patient MRN is required",
+    }
+    let ar: Message = build_ack_with_err(incoming, .AR, "ACK-003", "20261230120003", .Some("Rejected"), .Some(detail))?
+    let ar_errs: Vec<ErrSegment> = ar.errs()
+    assert ar_errs.len() == 1u64
+    assert ar_errs[0u64].error_location == "PID^1^3"
+    assert ar_errs[0u64].hl7_error_code.identifier == "101"
+    assert ar_errs[0u64].diagnostic_information == "PID-3 MRN invalid"
+    assert ar_errs[0u64].user_message == "Patient MRN is required"
+
+    // MLLP ACK helper round-trip
+    let mllp_ack: Vec<u8> = build_ack_mllp(incoming, .CA, "ACK-004", "20261230120004", .None)?
+    let parsed_ack: Message = parse_mllp_message(mllp_ack.view_of())?
+    let .Some(ca_msa) = parsed_ack.msa() else { assert false; return }
+    assert ca_msa.ack_code == .Some(.CA)
+    assert ca_msa.message_control_id == "CTRL-123"
+}
+
+// --- Fluent MessageBuilder & JSON Bridge ---
+
+test "builder & json bridge: construct message, round-trip HL7, and decode JSON via std.json.decode" {
+    let b: MessageBuilder = MessageBuilder.new_msh(MshHeader {
+        sending_application: "BLOOD_EHR",
+        sending_facility: "CLINIC_1",
+        receiving_application: "LAB_CORE",
+        receiving_facility: "CLINIC_1",
+        timestamp: "20261230160000-0300",
+        message_code: "ORU",
+        trigger_event: "R01",
+        message_structure: "ORU_R01",
+        control_id: "BLD-42",
+        processing_id: "P",
+        version_id: "2.5.1",
+    })
+    let _ = b.add_segment("PID")?
+    b.set_field(1u64, "1")
+    b.set_component(3u64, 1u64, "MRN-777")
+    b.set_subcomponent(3u64, 1u64, 4u64, 1u64, "CLINIC_1")
+    b.set_subcomponent(3u64, 1u64, 4u64, 2u64, "ISO")
+    b.set_component(3u64, 5u64, "MR")
+    b.set_component(5u64, 1u64, "SILVA")
+    b.set_component(5u64, 2u64, "ANA")
+    b.set_field_null(6u64)
+    b.set_field(8u64, "F")
+
+    let _ = b.add_segment("OBX")?
+    b.set_field(1u64, "1")
+    b.set_field(2u64, "ST")
+    b.set_component(3u64, 1u64, "NOTE")
+    b.set_field(5u64, "A|B^C\nLine2")
+    b.set_field(11u64, "F")
+
+    let built: Message = b.build()
+    let wire: str = b.build_hl7(.Cr)
+    let reparsed: Message = parse_hl7(wire)?
+    assert reparsed == built
+    assert reparsed.get_path("PID-3(1).4.2")? == .Some("ISO")
+    assert reparsed.get_path("PID-5.1")? == .Some("SILVA")
+    assert reparsed.get_path_state("PID-6")? == .Some(.ExplicitNull)
+    assert reparsed.get_path("OBX-5")? == .Some("A|B^C\nLine2")
+
+    // JSON Bridge validated strictly via std.json.decode<std.json.Value>
+    let json_text: str = to_json(reparsed)
+    let decoded: std.json.Value = std.json.decode<std.json.Value>(json_text)?
+    assert decoded.is_object()
+
+    // Inspect encoding object
+    let enc_obj: std.json.Value = decoded.get("encoding")?
+    assert enc_obj.get("field")? == .Str { value: "|" }
+    assert enc_obj.get("component")? == .Str { value: "^" }
+    assert enc_obj.get("truncation")?.is_null()
+
+    // Inspect header object
+    let hdr_obj: std.json.Value = decoded.get("header")?
+    assert hdr_obj.get("sending_application")? == .Str { value: "BLOOD_EHR" }
+    assert hdr_obj.get("message_code")? == .Str { value: "ORU" }
+    assert hdr_obj.get("trigger_event")? == .Str { value: "R01" }
+    assert hdr_obj.get("control_id")? == .Str { value: "BLD-42" }
+    assert hdr_obj.get("version_id")? == .Str { value: "2.5.1" }
+
+    // Inspect segments array: PID-6 explicit null encodes as JSON null; OBX-5 is unescaped
+    let segs: std.json.Value = decoded.get("segments")?
+    assert segs.is_array()
+    assert segs.len() == 3u64
+    let pid_json: std.json.Value = segs.at(1u64)?
+    assert pid_json.get("id")? == .Str { value: "PID" }
+    let pid_fields: std.json.Value = pid_json.get("fields")?
+    let pid6: std.json.Value = pid_fields.at(5u64)?
+    assert pid6.get("state")? == .Str { value: "null" }
+    assert pid6.get("value")?.is_null()
+
+    let obx_json: std.json.Value = segs.at(2u64)?
+    let obx5: std.json.Value = obx_json.get("fields")?.at(4u64)?
+    assert obx5.get("value")? == .Str { value: "A|B^C\nLine2" }
+}
+
+test "hl7 v2.7+ truncation char, ADT^A08 null semantics, multi-OBR/OBX, and builder helpers" {
+    // HL7 v2.7+ truncation delimiter `#` preserved through parse, unescape \L\, ACK, and JSON
+    let v27_wire: str = "MSH|^~\\&#|EHR|HOSP|REG|HOSP|20261230170000||ADT^A08|V27-1|P|2.7.1\r"
+    v27_wire.push("PID|1||MRN-1^^^HOSP^MR||SANTOS^PEDRO||19781103|M|||\"\"||\r")
+    v27_wire.push("NTE|1||Note with hash \\L\\ preserved\r")
+
+    let msg: Message = parse_hl7(v27_wire)?
+    assert msg.encoding.truncation == .Some(35u8)
+    assert msg.get_path("MSH-2")? == .Some("^~\\&#")
+    assert msg.get_path("NTE-3")? == .Some("Note with hash # preserved")
+    assert msg.get_path_state("PID-11")? == .Some(.ExplicitNull)
+    assert msg.get_path_state("PID-13")? == .Some(.Empty)
+
+    // PidSegment treats explicit null address as empty address list
+    let .Some(pid) = msg.pid() else { assert false; return }
+    assert pid.addresses.is_empty()
+    assert pid.primary_name().is_some()
+    assert pid.primary_id().is_some()
+
+    // ACK preserves v2.7+ `#` truncation character
+    let ack: Message = build_ack(msg, .AA, "ACK-V27-1", "20261230170001", .None)?
+    assert ack.encoding.truncation == .Some(35u8)
+    assert ack.get_path("MSH-2")? == .Some("^~\\&#")
+
+    // JSON exposes `"truncation": "#"`
+    let j: std.json.Value = std.json.decode<std.json.Value>(to_json(msg))?
+    assert j.get("encoding")?.get("truncation")? == .Str { value: "#" }
+
+    // Multi-OBR & repeating OBX-5 values
+    let multi: str = "MSH|^~\\&|LIS|LAB|EMR|HOSP|20261230180000||ORU^R01|M-10|P|2.5.1\r"
+    multi.push("OBR|1|P1|F1|CBC^Complete Blood Count^LN\r")
+    multi.push("OBX|1|NM|HGB^Hemoglobin||14.1|g/dL||N|||F\r")
+    multi.push("OBR|2|P2|F2|CULT^Blood Culture^LN\r")
+    multi.push("OBX|1|ST|ORG^Organism||E. coli~S. aureus|||A|||C\r")
+    let m_msg: Message = parse_hl7(multi)?
+    assert m_msg.obrs().len() == 2u64
+    assert m_msg.obxs().len() == 2u64
+    assert m_msg.get_path("OBR[2]-4.1")? == .Some("CULT")
+    assert m_msg.obxs()[1u64].values.len() == 2u64
+    assert m_msg.obxs()[1u64].values[0u64] == "E. coli"
+    assert m_msg.obxs()[1u64].values[1u64] == "S. aureus"
+    assert m_msg.get_path("OBX[2]-5(2)")? == .Some("S. aureus")
+
+    // Invalid UTF-8 & mismatched segment extractors & builder validation
+    let bad_utf8: [u8; 10] = [77u8, 83u8, 72u8, 124u8, 94u8, 126u8, 92u8, 38u8, 255u8, 254u8]
+    assert (try parse_hl7_bytes(bad_utf8)).is_err()
+
+    let .Some(msh_seg) = msg.segment("MSH") else { assert false; return }
+    assert (try PidSegment.from_segment(msh_seg, msg.encoding)).is_err()
+    assert (try Pv1Segment.from_segment(msh_seg, msg.encoding)).is_err()
+    assert (try ObrSegment.from_segment(msh_seg, msg.encoding)).is_err()
+    assert (try ObxSegment.from_segment(msh_seg, msg.encoding)).is_err()
+    assert (try MsaSegment.from_segment(msh_seg, msg.encoding)).is_err()
+    assert (try ErrSegment.from_segment(msh_seg, msg.encoding)).is_err()
+
+    // MessageBuilder select_segment, set_rep_component, invalid segment ID, and MLLP build
+    let b: MessageBuilder = MessageBuilder.new_msh(MshHeader {
+        sending_application: "A",
+        receiving_application: "B",
+        message_code: "ADT",
+        trigger_event: "A01",
+        control_id: "C1",
+    })
+    assert (try b.add_segment("pid")).is_err()
+    assert (try b.add_segment("PI")).is_err()
+    let pid_i: u64 = b.add_segment("PID")?
+    b.set_rep_component(3u64, 1u64, 1u64, "ID1")
+    b.set_rep_component(3u64, 2u64, 1u64, "ID2")
+    let _ = b.add_segment("PV1")?
+    b.set_field(2u64, "E")
+    b.select_segment(pid_i)
+    b.set_field(8u64, "U")
+    let mllp_bytes: Vec<u8> = b.build_mllp()
+    let parsed_mllp: Message = parse_mllp_message(mllp_bytes.view_of())?
+    assert parsed_mllp.get_path("PID-3(1).1")? == .Some("ID1")
+    assert parsed_mllp.get_path("PID-3(2).1")? == .Some("ID2")
+    assert parsed_mllp.get_path("PID-8")? == .Some("U")
+    assert parsed_mllp.get_path("PV1-2")? == .Some("E")
+}

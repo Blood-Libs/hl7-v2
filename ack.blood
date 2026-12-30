@@ -1,0 +1,204 @@
+/// Automatic HL7 v2.5.1 §2.9 Acknowledgment (`ACK`) generator (`AA`/`AE`/`AR`/`CA`/`CE`/`CR`),
+/// automatically swapping `SendingApp/Facility` ↔ `ReceivingApp/Facility`, preserving encoding,
+/// version, and processing ID, and emitting `MSA` (+ optional `ERR` for error/reject codes).
+namespace hl7_v2
+
+/// HL7 Table 0008 Acknowledgment Code (`MSA-1`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AckCode {
+    /// Original mode: Application Accept (`AA`).
+    AA,
+    /// Original mode: Application Error (`AE`).
+    AE,
+    /// Original mode: Application Reject (`AR`).
+    AR,
+    /// Enhanced mode: Commit Accept (`CA`).
+    CA,
+    /// Enhanced mode: Commit Error (`CE`).
+    CE,
+    /// Enhanced mode: Commit Reject (`CR`).
+    CR,
+}
+
+/// Format `AckCode` as its 2-character HL7 Table 0008 code.
+@inline
+pub fn AckCode.as_str(code: AckCode) -> str {
+    match code {
+        .AA => "AA",
+        .AE => "AE",
+        .AR => "AR",
+        .CA => "CA",
+        .CE => "CE",
+        .CR => "CR",
+    }
+}
+
+/// Parse a 2-character HL7 Table 0008 acknowledgment code.
+pub fn AckCode.from_str(s: str) -> AckCode fails { Hl7Error } {
+    if s == "AA" {
+        .AA
+    } else if s == "AE" {
+        .AE
+    } else if s == "AR" {
+        .AR
+    } else if s == "CA" {
+        .CA
+    } else if s == "CE" {
+        .CE
+    } else if s == "CR" {
+        .CR
+    } else {
+        fail .InvalidAckCode
+    }
+}
+
+/// True iff `code` represents acceptance (`AA` or `CA`).
+@inline
+pub fn AckCode.is_accept(code: AckCode) -> bool {
+    code is .AA | .CA
+}
+
+/// True iff `code` represents an error (`AE` or `CE`).
+@inline
+pub fn AckCode.is_error(code: AckCode) -> bool {
+    code is .AE | .CE
+}
+
+/// True iff `code` represents a rejection (`AR` or `CR`).
+@inline
+pub fn AckCode.is_reject(code: AckCode) -> bool {
+    code is .AR | .CR
+}
+
+/// Structured HL7 v2.5+ `ERR` segment details attached to an `AE` / `AR` / `CE` / `CR` acknowledgment.
+@derive(Eq, Show)
+pub struct AckErrorDetail {
+    /// Error Location (`ERR-2`, e.g. `"PID^1^3"`).
+    pub error_location: str,
+    /// HL7 Table 0357 Error Code (`ERR-3.1`, e.g. `"101"`, `"207"`).
+    pub hl7_error_code: str,
+    /// HL7 Table 0357 Error Text (`ERR-3.2`, e.g. `"Required field missing"`).
+    pub hl7_error_text: str,
+    /// Severity (`ERR-4`: `"E"` Error, `"W"` Warning, `"I"` Information).
+    pub severity: str,
+    /// Diagnostic Information (`ERR-7`).
+    pub diagnostic_info: str,
+    /// Human-readable User Message (`ERR-8`).
+    pub user_message: str,
+}
+
+priv fn default_ack_err_code(ack_code: AckCode) -> (str, str) {
+    match ack_code {
+        .AE | .CE => ("207", "Application internal error"),
+        .AR | .CR => ("206", "Application record locked or rejected"),
+        .AA | .CA => ("0", "Message accepted"),
+    }
+}
+
+/// Build an HL7 v2.5.1 §2.9 `ACK` response `Message` for `incoming` with optional structured `ERR` detail.
+///
+/// Automatically:
+/// - Preserves `incoming.encoding` (including custom delimiters or v2.7+ truncation `#`).
+/// - Swaps `MSH-3`/`MSH-4` (`SendingApp`/`SendingFacility`) ↔ `MSH-5`/`MSH-6` (`ReceivingApp`/`ReceivingFacility`).
+/// - Copies `MSH-11` (`ProcessingID`, defaulting to `"P"`) and `MSH-12` (`VersionID`, defaulting to `"2.5.1"`).
+/// - Emits `MSH-9` as `ACK^<trigger>^ACK` when `incoming` has a trigger event (else `ACK`).
+/// - Emits `MSA|<ack_code>|<incoming MSH-10>|<text>`.
+/// - Emits an `ERR` segment when `err_detail` is `.Some(...)`, or automatically on `AE`/`AR`/`CE`/`CR` when `text` is `.Some(...)`.
+pub fn build_ack_with_err(
+    incoming: Message,
+    ack_code: AckCode,
+    ack_control_id: str,
+    timestamp: str,
+    text: Option<str>,
+    err_detail: Option<AckErrorDetail>,
+) -> Message fails { Hl7Error } {
+    let in_msh: MshSegment = incoming.msh()?
+    let enc: EncodingChars = incoming.encoding
+
+    let proc_id: str = if in_msh.processing_id.is_empty() { "P" } else { in_msh.processing_id }
+    let ver_id: str = if in_msh.version_id.is_empty() { "2.5.1" } else { in_msh.version_id }
+
+    let ack_struct: str = if in_msh.message_type.trigger_event.is_empty() { "" } else { "ACK" }
+    let b: MessageBuilder = MessageBuilder.new_msh_with_encoding(
+        enc,
+        MshHeader {
+            sending_application: in_msh.receiving_application,
+            sending_facility: in_msh.receiving_facility,
+            receiving_application: in_msh.sending_application,
+            receiving_facility: in_msh.sending_facility,
+            timestamp: timestamp.clone(),
+            message_code: "ACK",
+            trigger_event: in_msh.message_type.trigger_event,
+            message_structure: ack_struct,
+            control_id: ack_control_id.clone(),
+            processing_id: proc_id,
+            version_id: ver_id,
+        },
+    )
+
+    // MSA segment
+    let _ = b.add_segment("MSA")?
+    b.set_field(1u64, ack_code.as_str())
+    b.set_field(2u64, in_msh.message_control_id)
+    if text is .Some(msg_text) {
+        b.set_field(3u64, msg_text)
+    }
+
+    // Optional ERR segment (explicit detail or auto-emitted on AE/AR/CE/CR with text)
+    if err_detail is .Some(ed) {
+        let _ = b.add_segment("ERR")?
+        if !ed.error_location.is_empty() {
+            b.set_field_raw(2u64, ed.error_location)
+        }
+        let code_val: str = if ed.hl7_error_code.is_empty() { default_ack_err_code(ack_code).0 } else { ed.hl7_error_code }
+        let text_val: str = if ed.hl7_error_text.is_empty() { default_ack_err_code(ack_code).1 } else { ed.hl7_error_text }
+        b.set_component(3u64, 1u64, code_val)
+        b.set_component(3u64, 2u64, text_val)
+        b.set_component(3u64, 3u64, "HL70357")
+        b.set_field(4u64, if ed.severity.is_empty() { "E" } else { ed.severity })
+        if !ed.diagnostic_info.is_empty() {
+            b.set_field(7u64, ed.diagnostic_info)
+        }
+        if !ed.user_message.is_empty() {
+            b.set_field(8u64, ed.user_message)
+        }
+    } else if !ack_code.is_accept() {
+        if text is .Some(msg_text) {
+            let (code_val, text_val): (str, str) = default_ack_err_code(ack_code)
+            let _ = b.add_segment("ERR")?
+            b.set_component(3u64, 1u64, code_val)
+            b.set_component(3u64, 2u64, text_val)
+            b.set_component(3u64, 3u64, "HL70357")
+            b.set_field(4u64, "E")
+            b.set_field(8u64, msg_text)
+        }
+    }
+
+    b.build()
+}
+
+/// Build an HL7 v2.5.1 §2.9 `ACK` response `Message` for `incoming`.
+/// Automatically swaps `SendingApp/Facility` ↔ `ReceivingApp/Facility`, copies `ProcessingID` and `VersionID`,
+/// builds `MSH` + `MSA`, and appends an `ERR` segment when `ack_code` is `AE`/`AR`/`CE`/`CR` with `text`.
+@inline
+pub fn build_ack(
+    incoming: Message,
+    ack_code: AckCode,
+    ack_control_id: str,
+    timestamp: str,
+    text: Option<str>,
+) -> Message fails { Hl7Error } {
+    build_ack_with_err(incoming, ack_code, ack_control_id, timestamp, text, .None)?
+}
+
+/// Build an HL7 `ACK` response for `incoming` and serialize it directly as an MLLP wire frame (`0x0B ... 0x1C 0x0D`).
+pub fn build_ack_mllp(
+    incoming: Message,
+    ack_code: AckCode,
+    ack_control_id: str,
+    timestamp: str,
+    text: Option<str>,
+) -> Vec<u8> fails { Hl7Error } {
+    let ack: Message = build_ack(incoming, ack_code, ack_control_id, timestamp, text)?
+    format_mllp(ack)
+}

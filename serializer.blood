@@ -1,0 +1,212 @@
+/// Canonical HL7 v2.x lossless serializer (`format_hl7`, `format_hl7_bytes`, `format_mllp`)
+/// honoring dynamic `EncodingChars` and `MSH`/`FHS`/`BHS` special field-1/field-2 rules.
+namespace hl7_v2
+
+/// Segment terminator line ending used when serializing HL7 v2.x messages.
+@derive(Copy, Eq, Show)
+pub enum LineEnding {
+    /// Standard HL7 v2.x segment terminator (`\r`, `0x0D`).
+    Cr,
+    /// Windows CRLF (`\r\n`, `0x0D 0x0A`).
+    CrLf,
+    /// Unix LF (`\n`, `0x0A`).
+    Lf,
+}
+
+priv fn push_line_ending(mut out: std.bytes.Bytes, le: LineEnding) {
+    match le {
+        .Cr => out.push_byte(13u8),
+        .CrLf => {
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+        },
+        .Lf => out.push_byte(10u8),
+    }
+}
+
+/// Write a `Component` (`&`-delimited subcomponents) into `out`.
+pub fn push_component(mut out: std.bytes.Bytes, comp: Component, enc: EncodingChars) {
+    for i in 0u64..comp.subcomponents.len() {
+        if i > 0u64 {
+            out.push_byte(enc.subcomponent)
+        }
+        if comp.subcomponents.get_view(i) is .Some(sc) {
+            out.push_str(sc.raw)
+        }
+    }
+}
+
+/// Format a `Component` as a raw HL7 wire string.
+pub fn format_component(comp: Component, enc: EncodingChars) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_component(mut out, comp, enc)
+    out.to_str() ?? ""
+}
+
+/// Write a `Repetition` (`^`-delimited components) into `out`.
+pub fn push_repetition(mut out: std.bytes.Bytes, rep: Repetition, enc: EncodingChars) {
+    for i in 0u64..rep.components.len() {
+        if i > 0u64 {
+            out.push_byte(enc.component)
+        }
+        if rep.components.get_view(i) is .Some(comp) {
+            push_component(mut out, comp, enc)
+        }
+    }
+}
+
+/// Format a `Repetition` as a raw HL7 wire string.
+pub fn format_repetition(rep: Repetition, enc: EncodingChars) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_repetition(mut out, rep, enc)
+    out.to_str() ?? ""
+}
+
+/// Write a `Field` (`~`-delimited repetitions) into `out`.
+pub fn push_field(mut out: std.bytes.Bytes, field: Field, enc: EncodingChars) {
+    for i in 0u64..field.repetitions.len() {
+        if i > 0u64 {
+            out.push_byte(enc.repetition)
+        }
+        if field.repetitions.get_view(i) is .Some(rep) {
+            push_repetition(mut out, rep, enc)
+        }
+    }
+}
+
+/// Format a `Field` as a raw HL7 wire string.
+pub fn format_field(field: Field, enc: EncodingChars) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_field(mut out, field, enc)
+    out.to_str() ?? ""
+}
+
+/// Write a `Segment` into `out` honoring the HL7 `MSH`/`FHS`/`BHS` field-1/field-2 rule.
+pub fn push_segment(mut out: std.bytes.Bytes, seg: Segment, enc: EncodingChars) {
+    out.push_byte(seg.id[0u64])
+    out.push_byte(seg.id[1u64])
+    out.push_byte(seg.id[2u64])
+
+    if seg.is_encoding_header() {
+        // SEG-1 is the field separator itself (no extra delimiter precedes it);
+        // SEG-2 immediately follows SEG-1 with no delimiter between them.
+        let seg_enc: EncodingChars = enc
+        if seg.fields.get_view(0u64) is .Some(f1) {
+            let s1: str = f1.first_raw()
+            if s1.is_empty() {
+                out.push_byte(enc.field)
+            } else {
+                out.push_str(s1)
+                let b1: [u8] = s1
+                if b1.len() == 1u64 {
+                    seg_enc = EncodingChars { field: b1[0u64], ..seg_enc }
+                }
+            }
+        } else {
+            out.push_byte(enc.field)
+        }
+
+        if seg.fields.get_view(1u64) is .Some(f2) {
+            let s2: str = f2.first_raw()
+            if s2.is_empty() {
+                out.push_str(enc.msh2_str())
+            } else {
+                out.push_str(s2)
+                let b2: [u8] = s2
+                if b2.len() == 4u64 || b2.len() == 5u64 {
+                    seg_enc = EncodingChars {
+                        field: seg_enc.field,
+                        component: b2[0u64],
+                        repetition: b2[1u64],
+                        escape: b2[2u64],
+                        subcomponent: b2[3u64],
+                        truncation: if b2.len() == 5u64 { .Some(b2[4u64]) } else { .None },
+                    }
+                }
+            }
+        } else {
+            out.push_str(enc.msh2_str())
+        }
+
+        for i in 2u64..seg.fields.len() {
+            out.push_byte(seg_enc.field)
+            if seg.fields.get_view(i) is .Some(f) {
+                push_field(mut out, f, seg_enc)
+            }
+        }
+        return
+    }
+
+    for i in 0u64..seg.fields.len() {
+        out.push_byte(enc.field)
+        if seg.fields.get_view(i) is .Some(f) {
+            push_field(mut out, f, enc)
+        }
+    }
+}
+
+/// Format a single `Segment` as a raw HL7 wire string (without trailing line ending).
+pub fn format_segment(seg: Segment, enc: EncodingChars) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_segment(mut out, seg, enc)
+    out.to_str() ?? ""
+}
+
+/// Format `msg` canonically with each segment terminated by `line_ending` (lossless round-trip).
+pub fn format_hl7(msg: Message, line_ending: LineEnding) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.segments.len() * 64u64)
+    let file_enc: EncodingChars = msg.encoding
+    let batch_enc: EncodingChars = msg.encoding
+    let msg_enc: EncodingChars = msg.encoding
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            if seg.is_encoding_header() {
+                let s1: str = if seg.fields.get_view(0u64) is .Some(f1) { f1.first_raw() } else { "" }
+                let s2: str = if seg.fields.get_view(1u64) is .Some(f2) { f2.first_raw() } else { "" }
+                let b1: [u8] = s1
+                let b2: [u8] = s2
+                if b1.len() == 1u64 && (b2.len() == 4u64 || b2.len() == 5u64) {
+                    let hdr_enc: EncodingChars = EncodingChars {
+                        field: b1[0u64],
+                        component: b2[0u64],
+                        repetition: b2[1u64],
+                        escape: b2[2u64],
+                        subcomponent: b2[3u64],
+                        truncation: if b2.len() == 5u64 { .Some(b2[4u64]) } else { .None },
+                    }
+                    if seg.is_id("FHS") {
+                        file_enc = hdr_enc
+                        batch_enc = hdr_enc
+                        msg_enc = hdr_enc
+                    } else if seg.is_id("BHS") {
+                        batch_enc = hdr_enc
+                        msg_enc = hdr_enc
+                    } else {
+                        msg_enc = hdr_enc
+                    }
+                }
+                push_segment(mut out, seg, msg_enc)
+            } else if seg.is_id("FTS") {
+                push_segment(mut out, seg, file_enc)
+            } else if seg.is_id("BTS") {
+                push_segment(mut out, seg, batch_enc)
+            } else {
+                push_segment(mut out, seg, msg_enc)
+            }
+            push_line_ending(mut out, line_ending)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Format `msg` as raw UTF-8 HL7 wire bytes with `line_ending`.
+pub fn format_hl7_bytes(msg: Message, line_ending: LineEnding) -> Vec<u8> {
+    let s: str = format_hl7(msg, line_ending)
+    let b: [u8] = s
+    b.to_vec()
+}
+
+/// Format `msg` using canonical `\r` segment terminators wrapped inside an MLLP frame (`0x0B ... 0x1C 0x0D`).
+pub fn format_mllp(msg: Message) -> Vec<u8> {
+    wrap_mllp_str(format_hl7(msg, .Cr))
+}

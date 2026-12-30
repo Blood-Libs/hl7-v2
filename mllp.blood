@@ -1,0 +1,302 @@
+/// MLLP (Minimal Lower Layer Protocol, `0x0B <payload> 0x1C 0x0D`) wire framing
+/// and zero-allocation HL7 `MSH` header metadata peek (`peek_msh_meta`).
+///
+/// Both `next_mllp_frame` and `peek_msh_meta` operate strictly on borrowed `[u8]` slices
+/// with zero heap allocations (verified under `@budget(max_heap_allocs: 0)`).
+namespace hl7_v2
+
+/// MLLP Start Block byte (`<VT>`, ASCII Vertical Tab, `0x0B`).
+pub const MLLP_START_BLOCK: u8 = 11u8
+
+/// MLLP End Block byte (`<FS>`, ASCII File Separator, `0x1C`).
+pub const MLLP_END_BLOCK: u8 = 28u8
+
+/// MLLP Carriage Return trailer byte (`<CR>`, `0x0D`).
+pub const MLLP_CR: u8 = 13u8
+
+/// Half-open byte span `[start, end)` within an HL7 wire buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    /// Inclusive start byte offset.
+    pub start: u64,
+    /// Exclusive end byte offset.
+    pub end: u64,
+}
+
+/// Construct an empty span at offset `0`.
+@inline
+pub fn Span.empty() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+/// Byte length of `s` (`end - start`, saturating at `0`).
+@inline
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True iff `s` covers zero bytes.
+@inline
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the slice `bytes[s.start..s.end]` without allocating.
+@inline
+pub fn Span.slice(s: Span, bytes: [u8]) -> [u8] {
+    let n: u64 = bytes.len()
+    let hi: u64 = if s.end > n { n } else { s.end }
+    let lo: u64 = if s.start > hi { hi } else { s.start }
+    bytes[lo..hi]
+}
+
+/// Zero-allocation byte-equality comparison between `bytes[s.start..s.end]` and `expected`.
+pub fn Span.slice_eq(s: Span, bytes: [u8], expected: [u8]) -> bool {
+    let sub: [u8] = s.slice(bytes)
+    let n: u64 = sub.len()
+    if n != expected.len() { return false }
+    for i in 0u64..n {
+        if sub[i] != expected[i] { return false }
+    }
+    true
+}
+
+/// Incremental MLLP frame scan verdict returned by `next_mllp_frame`.
+@derive(Copy, Eq, Show)
+pub enum MllpScan {
+    /// A complete MLLP frame was found: payload is `buf[start..end]`, next frame begins at `next_offset`.
+    Complete(u64, u64, u64),
+    /// More bytes are needed from the stream before the frame completes.
+    Incomplete,
+    /// Protocol framing error detected at the front or inside the frame.
+    Invalid(Hl7Error),
+}
+
+/// Scan a TCP/stream buffer `buf` for the next complete MLLP frame (`0x0B <payload> 0x1C 0x0D`)
+/// without performing any heap allocations (verified under `@budget(max_heap_allocs: 0)`).
+pub fn next_mllp_frame(buf: [u8]) -> MllpScan {
+    let n: u64 = buf.len()
+    if n == 0u64 { return .Incomplete }
+    if buf[0u64] != MLLP_START_BLOCK {
+        return .Invalid(.InvalidMllpFrame { at: 0u64 })
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let b: u8 = buf[i]
+        if b == MLLP_START_BLOCK {
+            return .Invalid(.InvalidMllpFrame { at: i })
+        }
+        if b == MLLP_END_BLOCK {
+            if i + 1u64 >= n {
+                return .Incomplete
+            }
+            if buf[i + 1u64] != MLLP_CR {
+                return .Invalid(.InvalidMllpFrame { at: i + 1u64 })
+            }
+            return .Complete(1u64, i, i + 2u64)
+        }
+        i += 1u64
+    }
+    .Incomplete
+}
+
+/// Wrap raw HL7 payload bytes into an MLLP wire frame (`0x0B <payload> 0x1C 0x0D`).
+pub fn wrap_mllp(payload: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 3u64)
+    out.push_byte(MLLP_START_BLOCK)
+    out.push_bytes(payload)
+    out.push_byte(MLLP_END_BLOCK)
+    out.push_byte(MLLP_CR)
+    out.into_vec()
+}
+
+/// Wrap a UTF-8 HL7 message string into an MLLP wire frame (`0x0B <payload> 0x1C 0x0D`).
+@inline
+pub fn wrap_mllp_str(payload: str) -> Vec<u8> {
+    wrap_mllp(payload)
+}
+
+/// Wrap `payload` into an MLLP frame after verifying it contains no forbidden raw `0x0B` or `0x1C` framing bytes.
+pub fn wrap_mllp_checked(payload: [u8]) -> Vec<u8> fails { Hl7Error } {
+    for i in 0u64..payload.len() {
+        let b: u8 = payload[i]
+        if b == MLLP_START_BLOCK || b == MLLP_END_BLOCK {
+            fail .InvalidMllpFrame { at: i }
+        }
+    }
+    wrap_mllp(payload)
+}
+
+/// Unwrap a single complete MLLP wire frame and return a zero-copy view of its payload bytes.
+/// Fails with `IncompleteMllpFrame` if truncated or `InvalidMllpFrame` on framing errors or trailing bytes.
+pub fn unwrap_mllp(frame: [u8]) -> [u8] fails { Hl7Error } {
+    if frame.len() == 0u64 { fail .Empty }
+    match next_mllp_frame(frame) {
+        .Complete(start, end, next_offset) => {
+            if next_offset != frame.len() {
+                fail .InvalidMllpFrame { at: next_offset }
+            }
+            frame[start..end]
+        },
+        .Incomplete => fail .IncompleteMllpFrame,
+        .Invalid(err) => fail err,
+    }
+}
+
+/// Split a concatenated byte stream of zero or more MLLP frames into owned payload buffers.
+/// Fails on invalid framing or a truncated trailing frame.
+pub fn split_mllp_frames(stream: [u8]) -> Vec<Vec<u8>> fails { Hl7Error } {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let offset: u64 = 0u64
+    let n: u64 = stream.len()
+    while offset < n {
+        match next_mllp_frame(stream[offset..n]) {
+            .Complete(start, end, next_off) => {
+                out.push(stream[offset + start..offset + end].to_vec())
+                offset += next_off
+            },
+            .Incomplete => fail .IncompleteMllpFrame,
+            .Invalid(err) => {
+                match err {
+                    .InvalidMllpFrame { at } => fail .InvalidMllpFrame { at: offset + at },
+                    _ => fail err,
+                }
+            },
+        }
+    }
+    out
+}
+
+// --- Zero-Allocation `MSH` Header Peek ---
+
+/// Zero-copy metadata extracted from an HL7 `MSH` segment without heap allocation.
+@derive(Eq, Show)
+pub struct MshMeta {
+    /// Dynamic encoding characters read from `MSH-1` and `MSH-2` (including optional v2.7+ truncation char).
+    pub encoding: EncodingChars,
+    /// Byte span of `MSH-3` (Sending Application).
+    pub sending_app: Span,
+    /// Byte span of `MSH-4` (Sending Facility).
+    pub sending_facility: Span,
+    /// Byte span of `MSH-5` (Receiving Application).
+    pub receiving_app: Span,
+    /// Byte span of `MSH-6` (Receiving Facility).
+    pub receiving_facility: Span,
+    /// Byte span of `MSH-7` (Date/Time of Message).
+    pub timestamp: Span,
+    /// Byte span of `MSH-9` (full Message Type, e.g. `ADT^A01^ADT_A01`).
+    pub message_type: Span,
+    /// Byte span of `MSH-9.1` (Message Code, e.g. `ADT`, `ORU`, `ORM`, `ACK`).
+    pub message_code: Span,
+    /// Byte span of `MSH-9.2` (Trigger Event, e.g. `A01`, `R01`, `O01`).
+    pub trigger_event: Span,
+    /// Byte span of `MSH-10` (Message Control ID).
+    pub control_id: Span,
+    /// Byte span of `MSH-11` (Processing ID, e.g. `P`, `T`, `D`).
+    pub processing_id: Span,
+    /// Byte span of `MSH-12` (Version ID, e.g. `2.5.1`, `2.3`, `2.8`).
+    pub version_id: Span,
+    /// Byte offset of the end of the `MSH` segment (immediately before `\r`/`\n` or EOF).
+    pub msh_end: u64,
+}
+
+priv fn split_first_two_components(bytes: [u8], span: Span, comp_sep: u8) -> (Span, Span) {
+    if span.is_empty() {
+        return (Span.empty(), Span.empty())
+    }
+    let pos: u64 = span.start
+    while pos < span.end && bytes[pos] != comp_sep {
+        pos += 1u64
+    }
+    let c1: Span = Span { start: span.start, end: pos }
+    if pos >= span.end {
+        return (c1, Span.empty())
+    }
+    let c2_start: u64 = pos + 1u64
+    let pos2: u64 = c2_start
+    while pos2 < span.end && bytes[pos2] != comp_sep {
+        pos2 += 1u64
+    }
+    (c1, Span { start: c2_start, end: pos2 })
+}
+
+/// Validate that `bytes` starts with an `MSH` segment and extract `EncodingChars`,
+/// `message_type` (`MSH-9`), `control_id` (`MSH-10`), `version_id` (`MSH-12`), and routing spans
+/// with zero heap allocations (verified under `@budget(max_heap_allocs: 0)`).
+pub fn peek_msh_meta(bytes: [u8]) -> MshMeta fails { Hl7Error } {
+    let n: u64 = bytes.len()
+    if n == 0u64 { fail .Empty }
+
+    let (enc, msh2_end): (EncodingChars, u64) = parse_encoding_chars_at(bytes, 0u64, false)?
+    let field_sep: u8 = enc.field
+
+    // Find end of MSH segment (`\r`, `\n`, or EOF).
+    let seg_end: u64 = msh2_end
+    while seg_end < n && bytes[seg_end] != 13u8 && bytes[seg_end] != 10u8 {
+        seg_end += 1u64
+    }
+
+    let sending_app: Span = Span.empty()
+    let sending_facility: Span = Span.empty()
+    let receiving_app: Span = Span.empty()
+    let receiving_facility: Span = Span.empty()
+    let timestamp: Span = Span.empty()
+    let message_type: Span = Span.empty()
+    let control_id: Span = Span.empty()
+    let processing_id: Span = Span.empty()
+    let version_id: Span = Span.empty()
+
+    // MSH-1 is at [3..4], MSH-2 is at [4..msh2_end]. If bytes[msh2_end] == field_sep, MSH-3 follows.
+    if msh2_end < seg_end && bytes[msh2_end] == field_sep {
+        let field_num: u64 = 3u64
+        let pos: u64 = msh2_end + 1u64
+        while true {
+            let f_start: u64 = pos
+            while pos < seg_end && bytes[pos] != field_sep {
+                pos += 1u64
+            }
+            let f_span: Span = Span { start: f_start, end: pos }
+            if field_num == 3u64 {
+                sending_app = f_span
+            } else if field_num == 4u64 {
+                sending_facility = f_span
+            } else if field_num == 5u64 {
+                receiving_app = f_span
+            } else if field_num == 6u64 {
+                receiving_facility = f_span
+            } else if field_num == 7u64 {
+                timestamp = f_span
+            } else if field_num == 9u64 {
+                message_type = f_span
+            } else if field_num == 10u64 {
+                control_id = f_span
+            } else if field_num == 11u64 {
+                processing_id = f_span
+            } else if field_num == 12u64 {
+                version_id = f_span
+            }
+
+            if pos >= seg_end { break }
+            pos += 1u64
+            field_num += 1u64
+        }
+    }
+
+    let (message_code, trigger_event): (Span, Span) = split_first_two_components(bytes, message_type, enc.component)
+
+    MshMeta {
+        encoding: enc,
+        sending_app,
+        sending_facility,
+        receiving_app,
+        receiving_facility,
+        timestamp,
+        message_type,
+        message_code,
+        trigger_event,
+        control_id,
+        processing_id,
+        version_id,
+        msh_end: seg_end,
+    }
+}

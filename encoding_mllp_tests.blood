@@ -1,0 +1,326 @@
+/// Unit tests for dynamic `EncodingChars` (standard, v2.7+ `#`, custom delimiters),
+/// the complete HL7 v2.x escape codec, MLLP wire framing, `peek_msh_meta`, and strict `Hl7Timestamp`.
+namespace hl7_v2
+
+// --- Dynamic EncodingChars ---
+
+test "encoding: standard v2.5.1, v2.7+ truncation, and custom delimiters" {
+    let std_enc: EncodingChars = EncodingChars.standard()
+    assert std_enc.is_valid()
+    assert std_enc.field == 124u8
+    assert std_enc.component == 94u8
+    assert std_enc.repetition == 126u8
+    assert std_enc.escape == 92u8
+    assert std_enc.subcomponent == 38u8
+    assert std_enc.truncation == .None
+    assert std_enc.field_str() == "|"
+    assert std_enc.msh2_str() == "^~\\&"
+
+    let v27: EncodingChars = EncodingChars.standard_v27()
+    assert v27.is_valid()
+    assert v27.truncation == .Some(35u8)
+    assert v27.msh2_str() == "^~\\&#"
+    assert v27.is_delimiter(35u8)
+    assert !std_enc.is_delimiter(35u8)
+
+    // Parse from MSH v2.7+ header with truncation `#`
+    let (parsed_v27, end_v27): (EncodingChars, u64) = parse_encoding_chars_at("MSH|^~\\&#|APP|FAC", 0u64, false)?
+    assert parsed_v27 == v27
+    assert end_v27 == 9u64
+
+    // Custom delimiters: `MSH#^~\&`
+    let (custom, end_c): (EncodingChars, u64) = parse_encoding_chars_at("MSH#^~\\&#APP#FAC", 0u64, false)?
+    assert custom.field == 35u8
+    assert custom.component == 94u8
+    assert custom.repetition == 126u8
+    assert custom.escape == 92u8
+    assert custom.subcomponent == 38u8
+    assert custom.truncation == .None
+    assert end_c == 8u64
+
+    // Duplicate delimiters rejected
+    let dup: EncodingChars = EncodingChars {
+        field: 124u8,
+        component: 124u8,
+        repetition: 126u8,
+        escape: 92u8,
+        subcomponent: 38u8,
+        truncation: .None,
+    }
+    assert !dup.is_valid()
+    assert (try parse_encoding_chars_at("MSH||~\\&|APP", 0u64, false)).is_err()
+    assert (try parse_encoding_chars_at("MSH|^~\\&^|APP", 0u64, false)).is_err()
+
+    // Non-printable delimiter rejected
+    assert (try parse_encoding_chars_at("MSH ^~\\& APP", 0u64, false)).is_err()
+
+    // Too short or too long MSH-2 rejected
+    assert (try parse_encoding_chars_at("MSH|^~\\|APP", 0u64, false)).is_err()
+    assert (try parse_encoding_chars_at("MSH|^~\\&#!|APP", 0u64, false)).is_err()
+}
+
+// --- Complete HL7 v2.x Escape Codec ---
+
+test "escape codec: standard delimiter, newline, hex, highlight, charset, and truncation escapes" {
+    let enc: EncodingChars = EncodingChars.standard()
+    let enc27: EncodingChars = EncodingChars.standard_v27()
+
+    // All 5 standard delimiter escapes
+    assert unescape_hl7_strict("A\\F\\B\\S\\C\\T\\D\\R\\E\\E\\F", enc)? == "A|B^C&D~E\\F"
+
+    // HL7 v2.7+ truncation escape \L\
+    assert unescape_hl7_strict("trunc\\L\\mark", enc27)? == "trunc#mark"
+    assert (try unescape_hl7_strict("trunc\\L\\mark", enc)).is_err()
+
+    // Line breaks \.br\ and \.sp\
+    assert unescape_hl7_strict("Line 1\\.br\\Line 2\\.sp\\Line 3", enc)? == "Line 1\nLine 2\nLine 3"
+    assert unescape_hl7_strict("A\\.sp3\\B", enc)? == "A\n\n\nB"
+
+    // Hex bytes \Xdddd\ (ASCII, CRLF, multi-byte UTF-8)
+    assert unescape_hl7_strict("Hi\\X20\\There\\X0D0A\\End", enc)? == "Hi There\r\nEnd"
+    assert unescape_hl7_strict("Caf\\XC3A9\\", enc)? == "Café"
+
+    // Raw binary bytes via unescape_hl7_bytes
+    let raw_hex: Vec<u8> = unescape_hl7_bytes("\\X00FF7F\\", enc, true)?
+    assert raw_hex.len() == 3u64
+    assert raw_hex[0u64] == 0u8
+    assert raw_hex[1u64] == 255u8
+    assert raw_hex[2u64] == 127u8
+
+    // Highlighting \H\ ... \N\ and ISO 2022 charset switches \Cdddd\ / \Mdddddd\
+    assert unescape_hl7_strict("Status: \\H\\CRITICAL\\N\\!", enc)? == "Status: CRITICAL!"
+    assert unescape_hl7_strict("\\C2842\\ASCII\\M242844\\Kanji\\M2442\\Done", enc)? == "ASCIIKanjiDone"
+
+    // Semantic tokenizer preserves highlight, line break, charset, and hex tokens
+    let toks: Vec<Hl7TextToken> = tokenize_hl7_escapes("Note:\\.br\\\\H\\HIGH\\N\\\\C2842\\\\M242844\\\\X0D0A\\", enc)?
+    assert toks.len() == 8u64
+    assert toks[0u64] == .Text("Note:")
+    assert toks[1u64] == .LineBreak
+    assert toks[2u64] == .HighlightStart
+    assert toks[3u64] == .Text("HIGH")
+    assert toks[4u64] == .HighlightEnd
+    assert toks[5u64] == .CharsetSingle("2842")
+    assert toks[6u64] == .CharsetMulti("242844")
+    assert toks[7u64] == .HexBytes([13u8, 10u8])
+
+    // Strict mode rejects unterminated, odd-length hex, bad hex, bad charset length
+    assert (try unescape_hl7_strict("abc\\F", enc)).is_err()
+    assert (try unescape_hl7_strict("\\X0\\", enc)).is_err()
+    assert (try unescape_hl7_strict("\\XZZ\\", enc)).is_err()
+    assert (try unescape_hl7_strict("\\C12\\", enc)).is_err()
+    assert (try unescape_hl7_strict("\\M12345\\", enc)).is_err()
+
+    // Lenient mode never fails on malformed escapes
+    assert unescape_hl7("abc\\F", enc) == "abc\\F"
+    assert unescape_hl7("\\XZZ\\ok", enc) == "\\XZZ\\ok"
+}
+
+test "escape codec: escape_hl7 with standard, v2.7+, and custom delimiters" {
+    let enc: EncodingChars = EncodingChars.standard()
+    let escaped: str = escape_hl7("a|b^c&d~e\\f\ng\rh", enc)
+    assert escaped == "a\\F\\b\\S\\c\\T\\d\\R\\e\\E\\f\\.br\\g\\X0D\\h"
+    assert unescape_hl7_strict(escaped, enc)? == "a|b^c&d~e\\f\ng\rh"
+
+    let enc27: EncodingChars = EncodingChars.standard_v27()
+    let esc27: str = escape_hl7("item#1|val", enc27)
+    assert esc27 == "item\\L\\1\\F\\val"
+    assert unescape_hl7_strict(esc27, enc27)? == "item#1|val"
+
+    // Custom escape char '!' and field sep '#'
+    let custom: EncodingChars = EncodingChars {
+        field: 35u8,
+        component: 94u8,
+        repetition: 126u8,
+        escape: 33u8,
+        subcomponent: 38u8,
+        truncation: .None,
+    }
+    let esc_c: str = escape_hl7("x#y!z\nw", custom)
+    assert esc_c == "x!F!y!E!z!.br!w"
+    assert unescape_hl7_strict(esc_c, custom)? == "x#y!z\nw"
+}
+
+// --- MLLP Wire Framing ---
+
+test "mllp: wrap, unwrap, multi-message stream, partial frames, and framing errors" {
+    let msg1: str = "MSH|^~\\&|EHR|HOSP|LAB|HOSP|20261230120000||ADT^A01|MSG001|P|2.5.1\rPID|1||12345||DOE^JOHN\r"
+    let msg2: str = "MSH|^~\\&|LAB|HOSP|EHR|HOSP|20261230120005||ACK^A01^ACK|ACK001|P|2.5.1\rMSA|AA|MSG001\r"
+
+    let f1: Vec<u8> = wrap_mllp_str(msg1)
+    assert f1[0u64] == MLLP_START_BLOCK
+    assert f1[f1.len() - 2u64] == MLLP_END_BLOCK
+    assert f1[f1.len() - 1u64] == MLLP_CR
+
+    let unwrapped: [u8] = unwrap_mllp(f1.view_of())?
+    assert std.text.from_utf8_slice(unwrapped)? == msg1
+
+    // Partial frames at every single prefix length must return Incomplete
+    for cut in 0u64..f1.len() {
+        let scan: MllpScan = next_mllp_frame(f1.view_of()[0u64..cut])
+        assert scan == .Incomplete
+    }
+    assert next_mllp_frame(f1.view_of()) == .Complete(1u64, f1.len() - 2u64, f1.len())
+
+    // Multi-message stream framing
+    let f2: Vec<u8> = wrap_mllp_str(msg2)
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f1.len() + f2.len())
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(f2.view_of())
+    let frames: Vec<Vec<u8>> = split_mllp_frames(stream.view_of())?
+    assert frames.len() == 2u64
+    assert std.text.from_utf8_slice(frames[0u64].view_of())? == msg1
+    assert std.text.from_utf8_slice(frames[1u64].view_of())? == msg2
+
+    // Trailing bytes rejected by single-frame unwrap_mllp
+    assert (try unwrap_mllp(stream.view_of())).is_err()
+
+    // Error cases: missing 0x0B, nested 0x0B, 0x1C followed by LF instead of CR
+    assert next_mllp_frame("MSH|^~\\&") == .Invalid(.InvalidMllpFrame { at: 0u64 })
+    let nested: [u8; 5] = [11u8, 65u8, 11u8, 28u8, 13u8]
+    assert next_mllp_frame(nested) == .Invalid(.InvalidMllpFrame { at: 2u64 })
+    let bad_cr: [u8; 4] = [11u8, 65u8, 28u8, 10u8]
+    assert next_mllp_frame(bad_cr) == .Invalid(.InvalidMllpFrame { at: 3u64 })
+
+    // wrap_mllp_checked rejects payloads containing raw 0x0B or 0x1C
+    let dirty: [u8; 3] = [65u8, 28u8, 66u8]
+    assert (try wrap_mllp_checked(dirty)).is_err()
+    assert (try wrap_mllp_checked("MSH|^~\\&|OK")).is_ok()
+}
+
+// --- Zero-Alloc MSH Peek ---
+
+test "peek_msh_meta: standard, v2.7+ truncation, custom delimiters, and errors" {
+    let raw: str = "MSH|^~\\&|EPIC|MAIN_HOSP|LABSYS|MAIN_HOSP|20261230141522-0500||ORU^R01^ORU_R01|CTRL98765|P|2.5.1\rPID|1||999\r"
+    let meta: MshMeta = peek_msh_meta(raw)?
+    assert meta.encoding == EncodingChars.standard()
+    assert meta.sending_app.slice_eq(raw, "EPIC")
+    assert meta.sending_facility.slice_eq(raw, "MAIN_HOSP")
+    assert meta.receiving_app.slice_eq(raw, "LABSYS")
+    assert meta.receiving_facility.slice_eq(raw, "MAIN_HOSP")
+    assert meta.timestamp.slice_eq(raw, "20261230141522-0500")
+    assert meta.message_type.slice_eq(raw, "ORU^R01^ORU_R01")
+    assert meta.message_code.slice_eq(raw, "ORU")
+    assert meta.trigger_event.slice_eq(raw, "R01")
+    assert meta.control_id.slice_eq(raw, "CTRL98765")
+    assert meta.processing_id.slice_eq(raw, "P")
+    assert meta.version_id.slice_eq(raw, "2.5.1")
+
+    // Custom delimiters `MSH#^~\&`
+    let custom: str = "MSH#^~\\&#APP1#FAC1#APP2#FAC2#20261230##ADT^A08#CID-42#T#2.8\r"
+    let cm: MshMeta = peek_msh_meta(custom)?
+    assert cm.encoding.field == 35u8
+    assert cm.message_code.slice_eq(custom, "ADT")
+    assert cm.trigger_event.slice_eq(custom, "A08")
+    assert cm.control_id.slice_eq(custom, "CID-42")
+    assert cm.version_id.slice_eq(custom, "2.8")
+
+    // v2.7+ with truncation `#`
+    let v27_raw: str = "MSH|^~\\&#|A|B|C|D|2026||ACK|K1|P|2.7.1\r"
+    let vm: MshMeta = peek_msh_meta(v27_raw)?
+    assert vm.encoding.truncation == .Some(35u8)
+    assert vm.message_code.slice_eq(v27_raw, "ACK")
+    assert vm.trigger_event.is_empty()
+    assert vm.control_id.slice_eq(v27_raw, "K1")
+    assert vm.version_id.slice_eq(v27_raw, "2.7.1")
+
+    // Errors
+    assert (try peek_msh_meta("")).is_err()
+    assert (try peek_msh_meta("PID|1||123")).is_err()
+    assert (try peek_msh_meta("MSH|^~")).is_err()
+    assert (try peek_msh_meta("MSH||~\\&|A")).is_err()
+}
+
+// --- Strict Hl7Timestamp ---
+
+test "timestamp: all precisions, leap years, timezones, and strict rejections" {
+    let t_y: Hl7Timestamp = Hl7Timestamp.parse("2026")?
+    assert t_y.year == 2026u16
+    assert t_y.month == .None
+    assert t_y.format() == "2026"
+
+    let t_ym: Hl7Timestamp = Hl7Timestamp.parse("202612")?
+    assert t_ym.month == .Some(12u8)
+    assert t_ym.day == .None
+    assert t_ym.format() == "202612"
+
+    let t_ymd: Hl7Timestamp = Hl7Timestamp.parse("20240229")?
+    assert t_ymd.year == 2024u16
+    assert t_ymd.month == .Some(2u8)
+    assert t_ymd.day == .Some(29u8)
+    assert t_ymd.format() == "20240229"
+
+    let t_full: Hl7Timestamp = Hl7Timestamp.parse("20261230142536.0750-0300")?
+    assert t_full.year == 2026u16
+    assert t_full.month == .Some(12u8)
+    assert t_full.day == .Some(30u8)
+    assert t_full.hour == .Some(14u8)
+    assert t_full.minute == .Some(25u8)
+    assert t_full.second == .Some(36u8)
+    assert t_full.frac_value == 750u16
+    assert t_full.frac_digits == 4u8
+    assert t_full.tz_offset_minutes == .Some(-180i16)
+    assert t_full.format() == "20261230142536.0750-0300"
+
+    let t_neg_z: Hl7Timestamp = Hl7Timestamp.parse("20260101000000-0000")?
+    assert t_neg_z.tz_offset_minutes == .Some(0i16)
+    assert t_neg_z.tz_neg_zero
+    assert t_neg_z.format() == "20260101000000-0000"
+
+    let t_plus: Hl7Timestamp = Hl7Timestamp.parse("20000229235959.5+0530")?
+    assert t_plus.tz_offset_minutes == .Some(330i16)
+    assert t_plus.format() == "20000229235959.5+0530"
+
+    // Strict rejections
+    assert !is_valid_hl7_timestamp("")
+    assert !is_valid_hl7_timestamp("202")
+    assert !is_valid_hl7_timestamp("20261")
+    assert !is_valid_hl7_timestamp("20260001")
+    assert !is_valid_hl7_timestamp("20261301")
+    assert !is_valid_hl7_timestamp("20250229") // 2025 is not a leap year
+    assert !is_valid_hl7_timestamp("19000229") // 1900 is not a leap year
+    assert !is_valid_hl7_timestamp("20260431") // April has 30 days
+    assert !is_valid_hl7_timestamp("202601012400") // Hour 24 invalid
+    assert !is_valid_hl7_timestamp("202601011260") // Minute 60 invalid
+    assert !is_valid_hl7_timestamp("20260101120060") // Second 60 invalid
+    assert !is_valid_hl7_timestamp("20260101120000.") // Empty fractional
+    assert !is_valid_hl7_timestamp("20260101120000.12345") // >4 fractional digits
+    assert !is_valid_hl7_timestamp("202601011200.5") // Fractional without seconds
+    assert !is_valid_hl7_timestamp("20260101+2400") // TZ hour 24 invalid
+    assert !is_valid_hl7_timestamp("20260101-0560") // TZ minute 60 invalid
+    assert !is_valid_hl7_timestamp("20260101Z") // 'Z' is RFC 3339, not HL7 TS
+}
+
+test "errors & ack codes: all Hl7Error formats and AckCode classification" {
+    let errs: [Hl7Error; 14] = [
+        .Empty,
+        .InvalidUtf8 { at: 4u64 },
+        .InvalidHeader { at: 0u64 },
+        .InvalidEncodingChars { at: 5u64 },
+        .InvalidSegmentId { at: 12u64 },
+        .InvalidEscape { at: 9u64 },
+        .InvalidTimestamp { at: 6u64 },
+        .InvalidMllpFrame { at: 2u64 },
+        .IncompleteMllpFrame,
+        .InvalidQueryPath { at: 3u64 },
+        .MissingSegment,
+        .MissingField { field: 10u64 },
+        .InvalidAckCode,
+        .BatchCountMismatch { declared: 3u64, actual: 2u64 },
+    ]
+    for i in 0u64..14u64 {
+        assert !errs[i].format().is_empty()
+    }
+
+    assert AckCode.from_str("AA")? == .AA
+    assert AckCode.from_str("AE")? == .AE
+    assert AckCode.from_str("AR")? == .AR
+    assert AckCode.from_str("CA")? == .CA
+    assert AckCode.from_str("CE")? == .CE
+    assert AckCode.from_str("CR")? == .CR
+    assert (try AckCode.from_str("XX")).is_err()
+
+    assert AckCode.AA.is_accept() && AckCode.CA.is_accept()
+    assert !AckCode.AE.is_accept() && !AckCode.AR.is_accept()
+    assert AckCode.AE.is_error() && AckCode.CE.is_error()
+    assert AckCode.AR.is_reject() && AckCode.CR.is_reject()
+}

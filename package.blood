@@ -1,0 +1,10 @@
+/// Pure Blood HL7 v2.x Clinical Healthcare Engine (v2.3 / v2.5.1 / v2.8) and MLLP Wire Framing.
+/// Dynamic delimiters, complete HL7 escape codec, hierarchical AST, 1-based Terser query paths,
+/// typed clinical segments (MSH/PID/PV1/OBR/OBX/MSA/ERR), automatic ACK generator, fluent builder, and JSON bridge.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "hl7_v2"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,56 @@
+/// Error types for HL7 v2.x (v2.3 / v2.5.1 / v2.8) parsing, MLLP framing,
+/// escape decoding, timestamp validation, query paths, and ACK construction.
+namespace hl7_v2
+
+/// Errors returned while framing, parsing, validating, querying, or building HL7 v2.x messages.
+@derive(Copy, Eq, Show)
+pub enum Hl7Error {
+    /// Input buffer or message string is empty.
+    Empty,
+    /// Input bytes are not valid UTF-8 at byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Missing or truncated header segment (`MSH`, `FHS`, or `BHS`) at byte offset `at`.
+    InvalidHeader { pub at: u64 },
+    /// Invalid, non-printable, duplicate, or wrong-length encoding characters (`MSH-1` / `MSH-2`) at byte offset `at`.
+    InvalidEncodingChars { pub at: u64 },
+    /// Malformed 3-character HL7 segment identifier (must start with `A-Z` followed by `A-Z0-9`) at byte offset `at`.
+    InvalidSegmentId { pub at: u64 },
+    /// Malformed, unsupported, or unterminated HL7 escape sequence at byte offset `at`.
+    InvalidEscape { pub at: u64 },
+    /// Malformed HL7 timestamp (`YYYY[MM[DD[HH[MM[SS[.SSSS]]]]]][±ZZZZ]`) or invalid calendar date/time at byte offset `at`.
+    InvalidTimestamp { pub at: u64 },
+    /// Malformed MLLP frame (expected `0x0B <payload> 0x1C 0x0D`, without nested `0x0B` or stray `0x1C`) at byte offset `at`.
+    InvalidMllpFrame { pub at: u64 },
+    /// MLLP frame ended before its closing `0x1C 0x0D` trailer arrived.
+    IncompleteMllpFrame,
+    /// Malformed 1-based HL7 query path (expected `SEG[seg]-field(rep).comp.subcomp`) at byte offset `at`.
+    InvalidQueryPath { pub at: u64 },
+    /// Required HL7 segment (such as `MSH` or `PID`) is missing or does not match the expected ID.
+    MissingSegment,
+    /// Required HL7 field at 1-based index `field` is missing or empty.
+    MissingField { pub field: u64 },
+    /// Unrecognized HL7 acknowledgment code (expected `AA`, `AE`, `AR`, `CA`, `CE`, or `CR`).
+    InvalidAckCode,
+    /// Batch trailer (`BTS` or `FTS`) count disagreed with actual message/batch count.
+    BatchCountMismatch { pub declared: u64, pub actual: u64 },
+}
+
+/// Format an `Hl7Error` as a human-readable diagnostic message.
+pub fn Hl7Error.format(e: Hl7Error) -> str {
+    match e {
+        .Empty => "HL7 input is empty",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte offset ${at}",
+        .InvalidHeader { at } => "invalid or missing HL7 header segment (MSH/FHS/BHS) at byte offset ${at}",
+        .InvalidEncodingChars { at } => "invalid HL7 encoding characters (MSH-1/MSH-2) at byte offset ${at}",
+        .InvalidSegmentId { at } => "invalid 3-character HL7 segment identifier at byte offset ${at}",
+        .InvalidEscape { at } => "invalid HL7 escape sequence at byte offset ${at}",
+        .InvalidTimestamp { at } => "invalid HL7 timestamp at byte offset ${at}",
+        .InvalidMllpFrame { at } => "invalid MLLP wire frame at byte offset ${at}",
+        .IncompleteMllpFrame => "incomplete MLLP wire frame (missing 0x1C 0x0D trailer)",
+        .InvalidQueryPath { at } => "invalid HL7 query path syntax at byte offset ${at}",
+        .MissingSegment => "expected HL7 segment is missing or has mismatched segment ID",
+        .MissingField { field } => "required HL7 field ${field} is missing or empty",
+        .InvalidAckCode => "invalid HL7 ACK code (expected AA, AE, AR, CA, CE, or CR)",
+        .BatchCountMismatch { declared, actual } => "HL7 batch trailer count mismatch: declared ${declared}, actual ${actual}",
+    }
+}

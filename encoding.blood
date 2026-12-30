@@ -1,0 +1,676 @@
+/// Dynamic HL7 v2.x encoding characters (`MSH-1` / `MSH-2`, including HL7 v2.7+ truncation `#`)
+/// and complete HL7 v2.x escape sequence codec (`\F\`, `\S\`, `\T\`, `\R\`, `\E\`, `\L\`,
+/// `\.br\`, `\.sp\`, `\Xdddd\`, `\Cdddd\`, `\Mdddddd\`, `\H\`, `\N\`).
+namespace hl7_v2
+
+priv const HEX_UPPER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+
+/// Dynamic HL7 v2.x delimiter set read from `MSH-1` and `MSH-2` (or `FHS`/`BHS`).
+@derive(Copy, Eq, Show)
+pub struct EncodingChars {
+    /// Field separator (`MSH-1`, default `'|'` `0x7C`).
+    pub field: u8,
+    /// Component separator (`MSH-2[0]`, default `'^'` `0x5E`).
+    pub component: u8,
+    /// Repetition separator (`MSH-2[1]`, default `'~'` `0x7E`).
+    pub repetition: u8,
+    /// Escape character (`MSH-2[2]`, default `'\\'` `0x5C`).
+    pub escape: u8,
+    /// Subcomponent separator (`MSH-2[3]`, default `'&'` `0x26`).
+    pub subcomponent: u8,
+    /// Optional HL7 v2.7+ truncation character (`MSH-2[4]`, typically `'#'` `0x23`).
+    pub truncation: Option<u8> = .None,
+}
+
+/// Standard HL7 v2.1–v2.6 encoding characters (`|^~\&`).
+@inline
+pub fn EncodingChars.standard() -> EncodingChars {
+    EncodingChars {
+        field: 124u8,
+        component: 94u8,
+        repetition: 126u8,
+        escape: 92u8,
+        subcomponent: 38u8,
+        truncation: .None,
+    }
+}
+
+/// Standard HL7 v2.7+ encoding characters including the truncation delimiter (`|^~\&` + `#`).
+@inline
+pub fn EncodingChars.standard_v27() -> EncodingChars {
+    EncodingChars {
+        field: 124u8,
+        component: 94u8,
+        repetition: 126u8,
+        escape: 92u8,
+        subcomponent: 38u8,
+        truncation: .Some(35u8),
+    }
+}
+
+/// True iff `b` is a printable non-whitespace ASCII delimiter byte (`0x21..=0x7E`).
+@inline
+pub fn is_valid_delimiter_byte(b: u8) -> bool {
+    b >= 33u8 && b <= 126u8
+}
+
+/// Validate that all configured encoding characters are printable ASCII and mutually distinct.
+/// Executes with zero heap allocations.
+pub fn EncodingChars.is_valid(enc: EncodingChars) -> bool {
+    let f: u8 = enc.field
+    let c: u8 = enc.component
+    let r: u8 = enc.repetition
+    let e: u8 = enc.escape
+    let s: u8 = enc.subcomponent
+    if !is_valid_delimiter_byte(f)
+        || !is_valid_delimiter_byte(c)
+        || !is_valid_delimiter_byte(r)
+        || !is_valid_delimiter_byte(e)
+        || !is_valid_delimiter_byte(s)
+    {
+        return false
+    }
+    if f == c || f == r || f == e || f == s
+        || c == r || c == e || c == s
+        || r == e || r == s
+        || e == s
+    {
+        return false
+    }
+    if enc.truncation is .Some(t) {
+        if !is_valid_delimiter_byte(t) { return false }
+        if t == f || t == c || t == r || t == e || t == s { return false }
+    }
+    true
+}
+
+/// True iff `b` matches any active HL7 delimiter in `enc`.
+@inline
+pub fn EncodingChars.is_delimiter(enc: EncodingChars, b: u8) -> bool {
+    if b == enc.field || b == enc.component || b == enc.repetition || b == enc.escape || b == enc.subcomponent {
+        return true
+    }
+    if enc.truncation is .Some(t) {
+        return b == t
+    }
+    false
+}
+
+/// Format `MSH-1` (the single field separator byte) as a `str`.
+pub fn EncodingChars.field_str(enc: EncodingChars) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    out.push_byte(enc.field)
+    out.to_str() ?? "|"
+}
+
+/// Format `MSH-2` (`^~\&` or `^~\&#` when `truncation` is present) as a `str`.
+pub fn EncodingChars.msh2_str(enc: EncodingChars) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    out.push_byte(enc.component)
+    out.push_byte(enc.repetition)
+    out.push_byte(enc.escape)
+    out.push_byte(enc.subcomponent)
+    if enc.truncation is .Some(t) {
+        out.push_byte(t)
+    }
+    out.to_str() ?? "^~\\&"
+}
+
+/// True iff `bytes[at..at + 3]` is `"MSH"`, `"FHS"`, or `"BHS"` (an encoding-declaring header segment).
+@inline
+pub fn is_encoding_header_id(id: [u8; 3]) -> bool {
+    let is_msh: bool = id[0u64] == 77u8 && id[1u64] == 83u8 && id[2u64] == 72u8
+    let is_fhs: bool = id[0u64] == 70u8 && id[1u64] == 72u8 && id[2u64] == 83u8
+    let is_bhs: bool = id[0u64] == 66u8 && id[1u64] == 72u8 && id[2u64] == 83u8
+    is_msh || is_fhs || is_bhs
+}
+
+/// True iff `id` is a valid HL7 3-character segment identifier (`[A-Z][A-Z0-9][A-Z0-9]`).
+@inline
+pub fn is_valid_segment_id(id: [u8; 3]) -> bool {
+    let b0: u8 = id[0u64]
+    let b1: u8 = id[1u64]
+    let b2: u8 = id[2u64]
+    let ok0: bool = b0 >= 65u8 && b0 <= 90u8
+    let ok1: bool = (b1 >= 65u8 && b1 <= 90u8) || (b1 >= 48u8 && b1 <= 57u8)
+    let ok2: bool = (b2 >= 65u8 && b2 <= 90u8) || (b2 >= 48u8 && b2 <= 57u8)
+    ok0 && ok1 && ok2
+}
+
+/// Parse `EncodingChars` directly from the start of a header segment (`MSH`, `FHS`, or `BHS`) at `offset`.
+/// Returns `(encoding, msh2_end_offset)` with zero heap allocations.
+pub fn parse_encoding_chars_at(bytes: [u8], offset: u64, allow_batch: bool) -> (EncodingChars, u64) fails { Hl7Error } {
+    let n: u64 = bytes.len()
+    if offset >= n { fail .Empty }
+    if n - offset < 8u64 { fail .InvalidHeader { at: offset } }
+
+    let id: [u8; 3] = [bytes[offset], bytes[offset + 1u64], bytes[offset + 2u64]]
+    let is_msh: bool = id[0u64] == 77u8 && id[1u64] == 83u8 && id[2u64] == 72u8
+    let is_batch_hdr: bool = allow_batch && is_encoding_header_id(id)
+    if !is_msh && !is_batch_hdr {
+        fail .InvalidHeader { at: offset }
+    }
+
+    let field_sep: u8 = bytes[offset + 3u64]
+    if !is_valid_delimiter_byte(field_sep) {
+        fail .InvalidEncodingChars { at: offset + 3u64 }
+    }
+
+    let msh2_start: u64 = offset + 4u64
+    let pos: u64 = msh2_start
+    while pos < n && bytes[pos] != field_sep && bytes[pos] != 13u8 && bytes[pos] != 10u8 {
+        if pos - msh2_start >= 5u64 {
+            fail .InvalidEncodingChars { at: pos }
+        }
+        pos += 1u64
+    }
+
+    let msh2_len: u64 = pos - msh2_start
+    if msh2_len != 4u64 && msh2_len != 5u64 {
+        fail .InvalidEncodingChars { at: msh2_start }
+    }
+
+    let trunc: Option<u8> = if msh2_len == 5u64 {
+        .Some(bytes[msh2_start + 4u64])
+    } else {
+        .None
+    }
+
+    let enc: EncodingChars = EncodingChars {
+        field: field_sep,
+        component: bytes[msh2_start],
+        repetition: bytes[msh2_start + 1u64],
+        escape: bytes[msh2_start + 2u64],
+        subcomponent: bytes[msh2_start + 3u64],
+        truncation: trunc,
+    }
+    if !enc.is_valid() {
+        fail .InvalidEncodingChars { at: msh2_start }
+    }
+    (enc, pos)
+}
+
+// --- HL7 v2.x Escape Sequence Codec ---
+
+/// Semantic token produced by `tokenize_hl7_escapes` when inspecting HL7 formatted text.
+@derive(Eq, Show)
+pub enum Hl7TextToken {
+    /// Literal decoded text fragment.
+    Text(str),
+    /// Line break (`\.br\` or `\.sp\`).
+    LineBreak,
+    /// Start highlighting (`\H\`).
+    HighlightStart,
+    /// End highlighting / resume normal text (`\N\`).
+    HighlightEnd,
+    /// Single-byte ISO 2022 character set switch (`\Cdddd\`).
+    CharsetSingle(str),
+    /// Multi-byte ISO 2022 character set switch (`\Mdddd\` or `\Mdddddd\`).
+    CharsetMulti(str),
+    /// Raw hexadecimal byte escape (`\Xdddd...\`).
+    HexBytes(Vec<u8>),
+    /// Recognized HL7 formatting directive (e.g. `.ce`, `.fi`, `.nf`, `.in+4`, `.ti-2`, `.sk 3`, or local `Z...`).
+    Directive(str),
+}
+
+@inline
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn all_hex_digits(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    for i in start..end {
+        if hex_nibble(bytes[i]).is_none() { return false }
+    }
+    true
+}
+
+priv fn decode_hex_into(bytes: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) -> bool {
+    let len: u64 = end - start
+    if len < 2u64 || (len & 1u64) != 0u64 { return false }
+    let i: u64 = start
+    while i < end {
+        let hi: Option<u8> = hex_nibble(bytes[i])
+        let lo: Option<u8> = hex_nibble(bytes[i + 1u64])
+        if hi is .Some(h) && lo is .Some(l) {
+            out.push_byte((h << 4u8) | l)
+        } else {
+            return false
+        }
+        i += 2u64
+    }
+    true
+}
+
+priv fn is_formatting_prefix(bytes: [u8], start: u64, end: u64, a: u8, b: u8) -> bool {
+    end - start >= 3u64 && bytes[start] == 46u8 && bytes[start + 1u64] == a && bytes[start + 2u64] == b
+}
+
+priv fn parse_sp_count(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    // Handles `.sp` (1 newline) or `.spN` / `.sp N` (clamped at 64).
+    let len: u64 = end - start
+    if len == 3u64 { return .Some(1u64) }
+    let pos: u64 = start + 3u64
+    if pos < end && bytes[pos] == 32u8 { pos += 1u64 }
+    if pos >= end { return .None }
+    let count: u64 = 0u64
+    while pos < end {
+        let b: u8 = bytes[pos]
+        if b < 48u8 || b > 57u8 { return .None }
+        let d: u64 = (b - 48u8).to_u64()
+        if count < 64u64 {
+            count = count * 10u64 + d
+        }
+        pos += 1u64
+    }
+    if count > 64u64 { .Some(64u64) } else { .Some(count) }
+}
+
+/// Decode HL7 v2.x escape sequences in raw bytes according to `enc`.
+/// When `strict` is `true`, malformed or unrecognized escape sequences fail with `Hl7Error.InvalidEscape`;
+/// when `strict` is `false`, unrecognized or unterminated escapes are preserved literally.
+pub fn unescape_hl7_bytes(raw: [u8], enc: EncodingChars, strict: bool) -> Vec<u8> fails { Hl7Error } {
+    let n: u64 = raw.len()
+    let esc: u8 = enc.escape
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b != esc {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+
+        // Find closing escape character.
+        let close: u64 = i + 1u64
+        while close < n && raw[close] != esc {
+            close += 1u64
+        }
+        if close >= n {
+            if strict { fail .InvalidEscape { at: i } }
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+
+        let seq_start: u64 = i + 1u64
+        let seq_len: u64 = close - seq_start
+        if seq_len == 0u64 {
+            if strict { fail .InvalidEscape { at: i } }
+            out.push_bytes(raw[i..close + 1u64])
+            i = close + 1u64
+            continue
+        }
+
+        let first: u8 = raw[seq_start]
+        if seq_len == 1u64 {
+            if first == 70u8 {
+                // \F\ -> field separator
+                out.push_byte(enc.field)
+                i = close + 1u64
+                continue
+            } else if first == 83u8 {
+                // \S\ -> component separator
+                out.push_byte(enc.component)
+                i = close + 1u64
+                continue
+            } else if first == 84u8 {
+                // \T\ -> subcomponent separator
+                out.push_byte(enc.subcomponent)
+                i = close + 1u64
+                continue
+            } else if first == 82u8 {
+                // \R\ -> repetition separator
+                out.push_byte(enc.repetition)
+                i = close + 1u64
+                continue
+            } else if first == 69u8 {
+                // \E\ -> escape character
+                out.push_byte(enc.escape)
+                i = close + 1u64
+                continue
+            } else if first == 76u8 {
+                // \L\ -> HL7 v2.7+ truncation character
+                if enc.truncation is .Some(tr) {
+                    out.push_byte(tr)
+                    i = close + 1u64
+                    continue
+                }
+                if strict { fail .InvalidEscape { at: i } }
+                out.push_bytes(raw[i..close + 1u64])
+                i = close + 1u64
+                continue
+            } else if first == 72u8 || first == 78u8 {
+                // \H\ (highlight) / \N\ (normal text): formatting control, zero literal text bytes
+                i = close + 1u64
+                continue
+            } else {
+                if strict { fail .InvalidEscape { at: i } }
+                out.push_bytes(raw[i..close + 1u64])
+                i = close + 1u64
+                continue
+            }
+        }
+
+        // Formatting escapes starting with '.' (HL7 §2.7.5)
+        if first == 46u8 {
+            if seq_len == 3u64 && raw[seq_start + 1u64] == 98u8 && raw[seq_start + 2u64] == 114u8 {
+                // \.br\ -> newline
+                out.push_byte(10u8)
+                i = close + 1u64
+                continue
+            } else if is_formatting_prefix(raw, seq_start, close, 115u8, 112u8) {
+                // \.sp\ or \.spN\
+                if parse_sp_count(raw, seq_start, close) is .Some(cnt) {
+                    for _ in 0u64..cnt {
+                        out.push_byte(10u8)
+                    }
+                    i = close + 1u64
+                    continue
+                }
+            } else if is_formatting_prefix(raw, seq_start, close, 99u8, 101u8) && seq_len == 3u64 {
+                // \.ce\ (end current line and center next)
+                out.push_byte(10u8)
+                i = close + 1u64
+                continue
+            } else if (is_formatting_prefix(raw, seq_start, close, 102u8, 105u8) && seq_len == 3u64)
+                || (is_formatting_prefix(raw, seq_start, close, 110u8, 102u8) && seq_len == 3u64)
+                || is_formatting_prefix(raw, seq_start, close, 105u8, 110u8)
+                || is_formatting_prefix(raw, seq_start, close, 116u8, 105u8)
+                || is_formatting_prefix(raw, seq_start, close, 115u8, 107u8)
+            {
+                // \.fi\, \.nf\, \.inN\, \.tiN\, \.skN\ formatting controls
+                i = close + 1u64
+                continue
+            }
+            if strict { fail .InvalidEscape { at: i } }
+            out.push_bytes(raw[i..close + 1u64])
+            i = close + 1u64
+            continue
+        }
+
+        // Hexadecimal byte data: \Xdddd...\ (HL7 §2.7.3)
+        if first == 88u8 {
+            let mark: u64 = out.len()
+            if decode_hex_into(raw, seq_start + 1u64, close, mut out) {
+                i = close + 1u64
+                continue
+            }
+            out.truncate(mark)
+            if strict { fail .InvalidEscape { at: i } }
+            out.push_bytes(raw[i..close + 1u64])
+            i = close + 1u64
+            continue
+        }
+
+        // Single-byte ISO 2022 character set switch: \Cdddd\ (HL7 §2.7.4)
+        if first == 67u8 {
+            if seq_len == 5u64 && all_hex_digits(raw, seq_start + 1u64, close) {
+                i = close + 1u64
+                continue
+            }
+            if strict { fail .InvalidEscape { at: i } }
+            out.push_bytes(raw[i..close + 1u64])
+            i = close + 1u64
+            continue
+        }
+
+        // Multi-byte ISO 2022 character set switch: \Mdddd\ or \Mdddddd\ (HL7 §2.7.4)
+        if first == 77u8 {
+            if (seq_len == 5u64 || seq_len == 7u64) && all_hex_digits(raw, seq_start + 1u64, close) {
+                i = close + 1u64
+                continue
+            }
+            if strict { fail .InvalidEscape { at: i } }
+            out.push_bytes(raw[i..close + 1u64])
+            i = close + 1u64
+            continue
+        }
+
+        // Locally defined escape sequence: \Z...\ (HL7 §2.7.6)
+        if first == 90u8 {
+            i = close + 1u64
+            continue
+        }
+
+        if strict { fail .InvalidEscape { at: i } }
+        out.push_bytes(raw[i..close + 1u64])
+        i = close + 1u64
+    }
+
+    out.into_vec()
+}
+
+/// Strictly decode HL7 v2.x escape sequences into UTF-8 text.
+/// Fails with `Hl7Error.InvalidEscape` on malformed escapes or `Hl7Error.InvalidUtf8` if `\Xdddd\` yields invalid UTF-8.
+pub fn unescape_hl7_strict(raw: str, enc: EncodingChars) -> str fails { Hl7Error } {
+    let decoded: Vec<u8> = unescape_hl7_bytes(raw, enc, true)?
+    let view_b: [u8] = decoded.view_of()
+    try {
+        std.text.from_utf8_slice(view_b)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: 0u64 },
+    }
+}
+
+/// Decode HL7 v2.x escape sequences into UTF-8 text (lenient mode: never fails or traps).
+/// Decodes `\F\`, `\S\`, `\T\`, `\R\`, `\E\`, `\L\`, `\.br\`, `\.sp\`, `\Xdddd\`,
+/// and cleanly strips `\H\`, `\N\`, `\Cdddd\`, `\Mdddddd\` display/charset control markers.
+pub fn unescape_hl7(raw: str, enc: EncodingChars) -> str {
+    let decoded: Vec<u8> = (try unescape_hl7_bytes(raw, enc, false)).ok() ?? Vec.new<u8>()
+    let view_b: [u8] = decoded.view_of()
+    if std.bytes.is_valid_utf8(view_b) {
+        std.text.from_utf8_slice(view_b) ?? ""
+    } else {
+        std.text.from_utf8_lossy(view_b)
+    }
+}
+
+/// Escape plain UTF-8 text into wire-safe HL7 v2.x content using `enc`.
+/// Escapes active delimiters (`\F\`, `\S\`, `\T\`, `\R\`, `\E\`, and `\L\` when `enc.truncation` is set),
+/// converts `'\n'` to `\.br\`, and encodes all other ASCII control bytes (`< 0x20`, including `'\r'`, `0x0B`, `0x1C`)
+/// as `\XHH\` so that `unescape_hl7(escape_hl7(s, enc), enc) == s` holds for all valid UTF-8 strings.
+pub fn escape_hl7(text: str, enc: EncodingChars) -> str {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    let esc: u8 = enc.escape
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+
+    for i in 0u64..n {
+        let b: u8 = raw[i]
+        if b == enc.field {
+            out.push_byte(esc)
+            out.push_byte(70u8)
+            out.push_byte(esc)
+        } else if b == enc.component {
+            out.push_byte(esc)
+            out.push_byte(83u8)
+            out.push_byte(esc)
+        } else if b == enc.subcomponent {
+            out.push_byte(esc)
+            out.push_byte(84u8)
+            out.push_byte(esc)
+        } else if b == enc.repetition {
+            out.push_byte(esc)
+            out.push_byte(82u8)
+            out.push_byte(esc)
+        } else if b == enc.escape {
+            out.push_byte(esc)
+            out.push_byte(69u8)
+            out.push_byte(esc)
+        } else if enc.truncation is .Some(tr) && b == tr {
+            out.push_byte(esc)
+            out.push_byte(76u8)
+            out.push_byte(esc)
+        } else if b == 10u8 {
+            out.push_byte(esc)
+            out.push_str(".br")
+            out.push_byte(esc)
+        } else if b < 32u8 {
+            out.push_byte(esc)
+            out.push_byte(88u8)
+            out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 15u8).to_u64()])
+            out.push_byte(esc)
+        } else {
+            out.push_byte(b)
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn flush_text_buf(mut buf: std.bytes.Bytes, mut tokens: Vec<Hl7TextToken>) {
+    if buf.is_empty() { return }
+    let s: str = if std.bytes.is_valid_utf8(buf.view_of()) {
+        std.text.from_utf8_slice(buf.view_of()) ?? ""
+    } else {
+        std.text.from_utf8_lossy(buf.view_of())
+    }
+    tokens.push(.Text(s))
+    buf.clear()
+}
+
+/// Tokenize HL7 v2.x text into semantic tokens, preserving `\H\` / `\N\` highlights,
+/// `\Cdddd\` / `\Mdddddd\` character set switches, `\Xdddd\` hex payloads, and `\.br\` line breaks.
+pub fn tokenize_hl7_escapes(raw: str, enc: EncodingChars) -> Vec<Hl7TextToken> fails { Hl7Error } {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let esc: u8 = enc.escape
+    let tokens: Vec<Hl7TextToken> = Vec.new<Hl7TextToken>()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b != esc {
+            buf.push_byte(b)
+            i += 1u64
+            continue
+        }
+
+        let close: u64 = i + 1u64
+        while close < n && bytes[close] != esc {
+            close += 1u64
+        }
+        if close >= n { fail .InvalidEscape { at: i } }
+
+        let seq_start: u64 = i + 1u64
+        let seq_len: u64 = close - seq_start
+        if seq_len == 0u64 { fail .InvalidEscape { at: i } }
+
+        let first: u8 = bytes[seq_start]
+        if seq_len == 1u64 {
+            if first == 70u8 {
+                buf.push_byte(enc.field)
+            } else if first == 83u8 {
+                buf.push_byte(enc.component)
+            } else if first == 84u8 {
+                buf.push_byte(enc.subcomponent)
+            } else if first == 82u8 {
+                buf.push_byte(enc.repetition)
+            } else if first == 69u8 {
+                buf.push_byte(enc.escape)
+            } else if first == 76u8 {
+                if enc.truncation is .Some(tr) {
+                    buf.push_byte(tr)
+                } else {
+                    fail .InvalidEscape { at: i }
+                }
+            } else if first == 72u8 {
+                flush_text_buf(mut buf, mut tokens)
+                tokens.push(.HighlightStart)
+            } else if first == 78u8 {
+                flush_text_buf(mut buf, mut tokens)
+                tokens.push(.HighlightEnd)
+            } else {
+                fail .InvalidEscape { at: i }
+            }
+            i = close + 1u64
+            continue
+        }
+
+        if first == 46u8 {
+            if seq_len == 3u64 && bytes[seq_start + 1u64] == 98u8 && bytes[seq_start + 2u64] == 114u8 {
+                flush_text_buf(mut buf, mut tokens)
+                tokens.push(.LineBreak)
+                i = close + 1u64
+                continue
+            } else if is_formatting_prefix(bytes, seq_start, close, 115u8, 112u8) {
+                if parse_sp_count(bytes, seq_start, close) is .Some(cnt) {
+                    flush_text_buf(mut buf, mut tokens)
+                    for _ in 0u64..cnt {
+                        tokens.push(.LineBreak)
+                    }
+                    i = close + 1u64
+                    continue
+                }
+            }
+            let dir: str = std.text.from_utf8_slice(bytes[seq_start..close]) ?? ""
+            flush_text_buf(mut buf, mut tokens)
+            tokens.push(.Directive(dir))
+            i = close + 1u64
+            continue
+        }
+
+        if first == 88u8 {
+            let hex_out: std.bytes.Bytes = std.bytes.Bytes.new()
+            if !decode_hex_into(bytes, seq_start + 1u64, close, mut hex_out) {
+                fail .InvalidEscape { at: i }
+            }
+            flush_text_buf(mut buf, mut tokens)
+            tokens.push(.HexBytes(hex_out.into_vec()))
+            i = close + 1u64
+            continue
+        }
+
+        if first == 67u8 {
+            if seq_len != 5u64 || !all_hex_digits(bytes, seq_start + 1u64, close) {
+                fail .InvalidEscape { at: i }
+            }
+            let code: str = std.text.from_utf8_slice(bytes[seq_start + 1u64..close]) ?? ""
+            flush_text_buf(mut buf, mut tokens)
+            tokens.push(.CharsetSingle(code))
+            i = close + 1u64
+            continue
+        }
+
+        if first == 77u8 {
+            if (seq_len != 5u64 && seq_len != 7u64) || !all_hex_digits(bytes, seq_start + 1u64, close) {
+                fail .InvalidEscape { at: i }
+            }
+            let code: str = std.text.from_utf8_slice(bytes[seq_start + 1u64..close]) ?? ""
+            flush_text_buf(mut buf, mut tokens)
+            tokens.push(.CharsetMulti(code))
+            i = close + 1u64
+            continue
+        }
+
+        if first == 90u8 {
+            let dir: str = std.text.from_utf8_slice(bytes[seq_start..close]) ?? ""
+            flush_text_buf(mut buf, mut tokens)
+            tokens.push(.Directive(dir))
+            i = close + 1u64
+            continue
+        }
+
+        fail .InvalidEscape { at: i }
+    }
+
+    flush_text_buf(mut buf, mut tokens)
+    tokens
+}

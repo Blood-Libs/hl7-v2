@@ -1,0 +1,395 @@
+/// HL7 v2.x parser (`parse_hl7`, `parse_hl7_bytes`, `parse_hl7_with`, `parse_mllp_message`,
+/// `parse_mllp_stream`, and batch `FHS`/`BHS`/`BTS`/`FTS` parser `parse_hl7_batch`).
+namespace hl7_v2
+
+/// Parser configuration controlling line ending leniency and batch header support.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Accept `\r\n` and `\n` segment terminators in addition to canonical HL7 `\r` (default `true`).
+    pub lenient_line_endings: bool = true,
+    /// Allow `FHS` and `BHS` batch header segments as the opening segment (default `true`).
+    pub allow_batch_headers: bool = true,
+    /// Enforce 3-character uppercase HL7 segment identifier syntax `[A-Z][A-Z0-9]{2}` (default `true`).
+    pub strict_segment_ids: bool = true,
+}
+
+/// Default `ParseOptions` (lenient `\r` / `\r\n` / `\n`, batch headers allowed, strict segment IDs).
+@inline
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        lenient_line_endings: true,
+        allow_batch_headers: true,
+        strict_segment_ids: true,
+    }
+}
+
+/// Strict HL7 v2.x `ParseOptions` (`\r` segment terminators only, must start with `MSH`).
+@inline
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions {
+        lenient_line_endings: false,
+        allow_batch_headers: false,
+        strict_segment_ids: true,
+    }
+}
+
+priv fn slice_to_owned_str(bytes: [u8], start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    std.text.from_utf8_slice(bytes[start..end]) ?? ""
+}
+
+priv fn parse_component_bytes(bytes: [u8], start: u64, end: u64, enc: EncodingChars) -> Component {
+    let subs: Vec<Subcomponent> = Vec.new<Subcomponent>()
+    let sub_sep: u8 = enc.subcomponent
+    let pos: u64 = start
+    while true {
+        let s_start: u64 = pos
+        while pos < end && bytes[pos] != sub_sep {
+            pos += 1u64
+        }
+        subs.push(Subcomponent { raw: slice_to_owned_str(bytes, s_start, pos) })
+        if pos >= end { break }
+        pos += 1u64
+    }
+    Component { subcomponents: subs }
+}
+
+priv fn parse_repetition_bytes(bytes: [u8], start: u64, end: u64, enc: EncodingChars) -> Repetition {
+    let comps: Vec<Component> = Vec.new<Component>()
+    let comp_sep: u8 = enc.component
+    let pos: u64 = start
+    while true {
+        let c_start: u64 = pos
+        while pos < end && bytes[pos] != comp_sep {
+            pos += 1u64
+        }
+        comps.push(parse_component_bytes(bytes, c_start, pos, enc))
+        if pos >= end { break }
+        pos += 1u64
+    }
+    Repetition { components: comps }
+}
+
+/// Parse a single non-header HL7 field (`~` repetitions -> `^` components -> `&` subcomponents).
+pub fn parse_field_bytes(bytes: [u8], start: u64, end: u64, enc: EncodingChars) -> Field {
+    let reps: Vec<Repetition> = Vec.new<Repetition>()
+    let rep_sep: u8 = enc.repetition
+    let pos: u64 = start
+    while true {
+        let r_start: u64 = pos
+        while pos < end && bytes[pos] != rep_sep {
+            pos += 1u64
+        }
+        reps.push(parse_repetition_bytes(bytes, r_start, pos, enc))
+        if pos >= end { break }
+        pos += 1u64
+    }
+    Field { repetitions: reps }
+}
+
+priv fn parse_encoding_header_segment(bytes: [u8], start: u64, end: u64, enc: EncodingChars) -> Segment fails { Hl7Error } {
+    if end - start < 8u64 { fail .InvalidHeader { at: start } }
+    let id: [u8; 3] = [bytes[start], bytes[start + 1u64], bytes[start + 2u64]]
+    let (seg_enc, msh2_end): (EncodingChars, u64) = parse_encoding_chars_at(bytes[start..end], 0u64, true)?
+    let abs_msh2_end: u64 = start + msh2_end
+
+    let fields: Vec<Field> = Vec.new<Field>()
+    // Field 1 (SEG-1): literal field separator byte, never split.
+    fields.push(Field.from_raw(seg_enc.field_str()))
+    // Field 2 (SEG-2): literal encoding characters string, never split.
+    fields.push(Field.from_raw(seg_enc.msh2_str()))
+
+    let field_sep: u8 = seg_enc.field
+    if abs_msh2_end < end {
+        if bytes[abs_msh2_end] != field_sep {
+            fail .InvalidEncodingChars { at: abs_msh2_end }
+        }
+        let pos: u64 = abs_msh2_end + 1u64
+        while true {
+            let f_start: u64 = pos
+            while pos < end && bytes[pos] != field_sep {
+                pos += 1u64
+            }
+            fields.push(parse_field_bytes(bytes, f_start, pos, seg_enc))
+            if pos >= end { break }
+            pos += 1u64
+        }
+    }
+
+    let _ = enc
+    Segment { id, fields }
+}
+
+priv fn parse_regular_segment(bytes: [u8], start: u64, end: u64, enc: EncodingChars, strict_ids: bool) -> Segment fails { Hl7Error } {
+    if end - start < 3u64 { fail .InvalidSegmentId { at: start } }
+    let id: [u8; 3] = [bytes[start], bytes[start + 1u64], bytes[start + 2u64]]
+    if strict_ids && !is_valid_segment_id(id) {
+        fail .InvalidSegmentId { at: start }
+    }
+
+    let field_sep: u8 = enc.field
+    let fields: Vec<Field> = Vec.new<Field>()
+
+    if start + 3u64 < end {
+        if bytes[start + 3u64] != field_sep {
+            fail .InvalidSegmentId { at: start + 3u64 }
+        }
+        let pos: u64 = start + 4u64
+        while true {
+            let f_start: u64 = pos
+            while pos < end && bytes[pos] != field_sep {
+                pos += 1u64
+            }
+            fields.push(parse_field_bytes(bytes, f_start, pos, enc))
+            if pos >= end { break }
+            pos += 1u64
+        }
+    }
+
+    Segment { id, fields }
+}
+
+/// Parse an HL7 v2.x message from raw UTF-8 bytes with custom `ParseOptions`.
+/// Validates UTF-8, extracts dynamic `EncodingChars` from the opening header (`MSH`, or `FHS`/`BHS`),
+/// and builds the full hierarchical AST preserving empty vs explicit-null (`""`) fields.
+pub fn parse_hl7_bytes_with(bytes: [u8], opts: ParseOptions) -> Message fails { Hl7Error } {
+    let n: u64 = bytes.len()
+    if n == 0u64 { fail .Empty }
+    if !std.bytes.is_valid_utf8(bytes) {
+        fail .InvalidUtf8 { at: 0u64 }
+    }
+
+    // In strict mode, reject stray `\n` bytes anywhere in the input.
+    if !opts.lenient_line_endings {
+        for i in 0u64..n {
+            if bytes[i] == 10u8 {
+                fail .InvalidHeader { at: i }
+            }
+        }
+    }
+
+    // Parse opening encoding header from offset 0.
+    let (enc, _): (EncodingChars, u64) = parse_encoding_chars_at(bytes, 0u64, opts.allow_batch_headers)?
+
+    let segments: Vec<Segment> = Vec.new<Segment>()
+    let pos: u64 = 0u64
+    let file_enc: EncodingChars = enc
+    let batch_enc: EncodingChars = enc
+    let msg_enc: EncodingChars = enc
+
+    while pos < n {
+        let seg_start: u64 = pos
+        while pos < n && bytes[pos] != 13u8 && (!opts.lenient_line_endings || bytes[pos] != 10u8) {
+            pos += 1u64
+        }
+        let seg_end: u64 = pos
+
+        // Advance past segment terminator (`\r`, `\r\n`, or `\n`).
+        if pos < n {
+            if bytes[pos] == 13u8 {
+                pos += 1u64
+                if opts.lenient_line_endings && pos < n && bytes[pos] == 10u8 {
+                    pos += 1u64
+                }
+            } else if opts.lenient_line_endings && bytes[pos] == 10u8 {
+                pos += 1u64
+            }
+        }
+
+        // Skip empty trailing/blank lines between segments.
+        if seg_end == seg_start {
+            continue
+        }
+
+        if seg_end - seg_start < 3u64 {
+            fail .InvalidSegmentId { at: seg_start }
+        }
+        let id: [u8; 3] = [bytes[seg_start], bytes[seg_start + 1u64], bytes[seg_start + 2u64]]
+        if is_encoding_header_id(id) {
+            let (hdr_enc, _): (EncodingChars, u64) = parse_encoding_chars_at(bytes[seg_start..seg_end], 0u64, true)?
+            if id[0u64] == 70u8 {
+                file_enc = hdr_enc
+                batch_enc = hdr_enc
+                msg_enc = hdr_enc
+            } else if id[0u64] == 66u8 {
+                batch_enc = hdr_enc
+                msg_enc = hdr_enc
+            } else {
+                msg_enc = hdr_enc
+            }
+            let seg: Segment = parse_encoding_header_segment(bytes, seg_start, seg_end, hdr_enc)?
+            segments.push(move seg)
+        } else {
+            let is_bts: bool = id[0u64] == 66u8 && id[1u64] == 84u8 && id[2u64] == 83u8
+            let is_fts: bool = id[0u64] == 70u8 && id[1u64] == 84u8 && id[2u64] == 83u8
+            let seg_enc: EncodingChars = if is_fts {
+                file_enc
+            } else if is_bts {
+                batch_enc
+            } else {
+                msg_enc
+            }
+            let seg: Segment = parse_regular_segment(bytes, seg_start, seg_end, seg_enc, opts.strict_segment_ids)?
+            segments.push(move seg)
+        }
+    }
+
+    if segments.is_empty() { fail .Empty }
+    Message { encoding: enc, segments }
+}
+
+/// Parse an HL7 v2.x message from raw UTF-8 bytes with default options (`\r`, `\r\n`, `\n` accepted).
+@inline
+pub fn parse_hl7_bytes(bytes: [u8]) -> Message fails { Hl7Error } {
+    parse_hl7_bytes_with(bytes, ParseOptions.default())?
+}
+
+/// Parse an HL7 v2.x message from a UTF-8 `str` with custom `ParseOptions`.
+@inline
+pub fn parse_hl7_with(input: str, opts: ParseOptions) -> Message fails { Hl7Error } {
+    parse_hl7_bytes_with(input, opts)?
+}
+
+/// Parse an HL7 v2.x message from a UTF-8 `str` with default options (`\r`, `\r\n`, `\n` accepted).
+@inline
+pub fn parse_hl7(input: str) -> Message fails { Hl7Error } {
+    parse_hl7_bytes_with(input, ParseOptions.default())?
+}
+
+/// Unwrap a single complete MLLP frame (`0x0B ... 0x1C 0x0D`) and parse the enclosed HL7 v2.x message.
+pub fn parse_mllp_message(frame: [u8]) -> Message fails { Hl7Error } {
+    let payload: [u8] = unwrap_mllp(frame)?
+    parse_hl7_bytes(payload)?
+}
+
+/// Split a concatenated MLLP stream of one or more frames and parse every enclosed HL7 v2.x message.
+pub fn parse_mllp_stream(stream: [u8]) -> Vec<Message> fails { Hl7Error } {
+    let frames: Vec<Vec<u8>> = split_mllp_frames(stream)?
+    let out: Vec<Message> = Vec.with_capacity<Message>(frames.len())
+    for i in 0u64..frames.len() {
+        if frames.get_view(i) is .Some(payload) {
+            out.push(parse_hl7_bytes(payload.view_of())?)
+        }
+    }
+    out
+}
+
+// --- HL7 Batch Container (`FHS` / `BHS` / `MSH...` / `BTS` / `FTS`) ---
+
+/// Structured HL7 v2.x batch file / batch container (`FHS`/`BHS`/`BTS`/`FTS`) holding individual messages.
+@derive(Eq, Show)
+pub struct Hl7Batch {
+    /// Encoding characters from the outer header (`FHS`, `BHS`, or first `MSH`).
+    pub encoding: EncodingChars,
+    /// Optional File Header Segment (`FHS`).
+    pub fhs: Option<Segment>,
+    /// Optional Batch Header Segment (`BHS`).
+    pub bhs: Option<Segment>,
+    /// Individual HL7 messages (each beginning with `MSH`).
+    pub messages: Vec<Message>,
+    /// Optional Batch Trailer Segment (`BTS`).
+    pub bts: Option<Segment>,
+    /// Optional File Trailer Segment (`FTS`).
+    pub fts: Option<Segment>,
+}
+
+priv fn parse_optional_count_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    (try std.num.parse_u64(raw)).ok()
+}
+
+/// Parse an HL7 v2.x batch payload (`FHS`/`BHS` envelope wrapping zero or more `MSH` messages,
+/// terminated by optional `BTS`/`FTS`), validating `BTS-1` message count when present.
+pub fn parse_hl7_batch(input: str) -> Hl7Batch fails { Hl7Error } {
+    let flat: Message = parse_hl7_with(input, ParseOptions.default())?
+    let enc: EncodingChars = flat.encoding
+
+    let fhs: Option<Segment> = .None
+    let bhs: Option<Segment> = .None
+    let bts: Option<Segment> = .None
+    let fts: Option<Segment> = .None
+    let messages: Vec<Message> = Vec.new<Message>()
+
+    let cur_segs: Vec<Segment> = Vec.new<Segment>()
+    let cur_enc: EncodingChars = enc
+    let in_message: bool = false
+
+    for i in 0u64..flat.segments.len() {
+        if flat.segments.get_view(i) is .Some(seg) {
+            if seg.is_id("FHS") {
+                if in_message {
+                    messages.push(Message { encoding: cur_enc, segments: cur_segs })
+                    cur_segs = Vec.new<Segment>()
+                    in_message = false
+                }
+                fhs = .Some(seg.to_owned())
+            } else if seg.is_id("BHS") {
+                if in_message {
+                    messages.push(Message { encoding: cur_enc, segments: cur_segs })
+                    cur_segs = Vec.new<Segment>()
+                    in_message = false
+                }
+                bhs = .Some(seg.to_owned())
+            } else if seg.is_id("BTS") {
+                if in_message {
+                    messages.push(Message { encoding: cur_enc, segments: cur_segs })
+                    cur_segs = Vec.new<Segment>()
+                    in_message = false
+                }
+                bts = .Some(seg.to_owned())
+            } else if seg.is_id("FTS") {
+                if in_message {
+                    messages.push(Message { encoding: cur_enc, segments: cur_segs })
+                    cur_segs = Vec.new<Segment>()
+                    in_message = false
+                }
+                fts = .Some(seg.to_owned())
+            } else if seg.is_id("MSH") {
+                if in_message {
+                    messages.push(Message { encoding: cur_enc, segments: cur_segs })
+                    cur_segs = Vec.new<Segment>()
+                }
+                // Extract per-message EncodingChars from this MSH-1 / MSH-2.
+                let m1: str = seg.field_raw(1u64, enc)
+                let m2: str = seg.field_raw(2u64, enc)
+                let m1b: [u8] = m1
+                let m2b: [u8] = m2
+                if m1b.len() == 1u64 && (m2b.len() == 4u64 || m2b.len() == 5u64) {
+                    cur_enc = EncodingChars {
+                        field: m1b[0u64],
+                        component: m2b[0u64],
+                        repetition: m2b[1u64],
+                        escape: m2b[2u64],
+                        subcomponent: m2b[3u64],
+                        truncation: if m2b.len() == 5u64 { .Some(m2b[4u64]) } else { .None },
+                    }
+                } else {
+                    cur_enc = enc
+                }
+                cur_segs.push(seg.to_owned())
+                in_message = true
+            } else {
+                if !in_message {
+                    fail .InvalidHeader { at: 0u64 }
+                }
+                cur_segs.push(seg.to_owned())
+            }
+        }
+    }
+
+    if in_message {
+        messages.push(Message { encoding: cur_enc, segments: cur_segs })
+    }
+
+    // Validate BTS-1 batch message count when declared.
+    if bts is .Some(bts_seg) {
+        let count_raw: str = bts_seg.field_raw(1u64, enc)
+        if parse_optional_count_u64(count_raw) is .Some(declared) {
+            if declared != messages.len() {
+                fail .BatchCountMismatch { declared, actual: messages.len() }
+            }
+        }
+    }
+
+    Hl7Batch { encoding: enc, fhs, bhs, messages, bts, fts }
+}

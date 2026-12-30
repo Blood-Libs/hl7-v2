@@ -1,0 +1,1051 @@
+/// Typed HL7 v2.x clinical segment accessors (`MshSegment`, `PidSegment`, `Pv1Segment`,
+/// `ObrSegment`, `ObxSegment`, `MsaSegment`, `ErrSegment`), clinical composite datatypes
+/// (`CX`, `XPN`, `XAD`, `XTN`, `CE`, `PL`, `XCN`), and strict `Hl7Timestamp` parser/validator.
+namespace hl7_v2
+
+// --- Strict HL7 Timestamp (`YYYY[MM[DD[HH[MM[SS[.SSSS]]]]]][±ZZZZ]`) ---
+
+/// Strict HL7 v2.x DTM / TS timestamp (`YYYY[MM[DD[HH[MM[SS[.SSSS]]]]]][±ZZZZ]`).
+@derive(Copy, Eq, Show)
+pub struct Hl7Timestamp {
+    /// 4-digit Gregorian year (`0000..=9999`).
+    pub year: u16,
+    /// Optional month (`1..=12`).
+    pub month: Option<u8>,
+    /// Optional day of month (`1..=days_in_month(year, month)`).
+    pub day: Option<u8>,
+    /// Optional hour (`0..=23`).
+    pub hour: Option<u8>,
+    /// Optional minute (`0..=59`).
+    pub minute: Option<u8>,
+    /// Optional second (`0..=59`).
+    pub second: Option<u8>,
+    /// Fractional second value (`0..=9999`), interpreted with `frac_digits` decimal places.
+    pub frac_value: u16,
+    /// Number of fractional second digits (`0..=4`; non-zero only when `second` is `.Some`).
+    pub frac_digits: u8,
+    /// Optional timezone offset in signed minutes (`-1439..=+1439`).
+    pub tz_offset_minutes: Option<i16>,
+    /// True iff the timezone was explicitly formatted as `-0000`.
+    pub tz_neg_zero: bool,
+}
+
+/// True iff `year` is a Gregorian leap year.
+@inline
+pub fn is_leap_year(year: u16) -> bool {
+    (year % 4u16 == 0u16 && year % 100u16 != 0u16) || (year % 400u16 == 0u16)
+}
+
+/// Number of calendar days in `(year, month)` (`1..=12`), or `0` for invalid months.
+pub fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if is_leap_year(year) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+@inline
+priv fn ts_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn parse_2digits(bytes: [u8], at: u64) -> u8 fails { Hl7Error } {
+    if at + 2u64 > bytes.len() { fail .InvalidTimestamp { at } }
+    let d0: u8 = bytes[at]
+    let d1: u8 = bytes[at + 1u64]
+    if !ts_is_digit(d0) || !ts_is_digit(d1) { fail .InvalidTimestamp { at } }
+    (d0 - 48u8) * 10u8 + (d1 - 48u8)
+}
+
+@inline
+priv fn parse_4digits(bytes: [u8], at: u64) -> u16 fails { Hl7Error } {
+    if at + 4u64 > bytes.len() { fail .InvalidTimestamp { at } }
+    let d0: u8 = bytes[at]
+    let d1: u8 = bytes[at + 1u64]
+    let d2: u8 = bytes[at + 2u64]
+    let d3: u8 = bytes[at + 3u64]
+    if !ts_is_digit(d0) || !ts_is_digit(d1) || !ts_is_digit(d2) || !ts_is_digit(d3) {
+        fail .InvalidTimestamp { at }
+    }
+    (d0 - 48u8).to_u16() * 1000u16
+        + (d1 - 48u8).to_u16() * 100u16
+        + (d2 - 48u8).to_u16() * 10u16
+        + (d3 - 48u8).to_u16()
+}
+
+/// Parse and strictly validate an HL7 v2.x timestamp (`YYYY[MM[DD[HH[MM[SS[.SSSS]]]]]][±ZZZZ]`)
+/// with zero heap allocations (verified under `@budget(max_heap_allocs: 0)`).
+pub fn Hl7Timestamp.parse_bytes(bytes: [u8]) -> Hl7Timestamp fails { Hl7Error } {
+    let n: u64 = bytes.len()
+    if n < 4u64 { fail .InvalidTimestamp { at: 0u64 } }
+
+    let year: u16 = parse_4digits(bytes, 0u64)?
+    let pos: u64 = 4u64
+
+    let month: Option<u8> = .None
+    let day: Option<u8> = .None
+    let hour: Option<u8> = .None
+    let minute: Option<u8> = .None
+    let second: Option<u8> = .None
+    let frac_value: u16 = 0u16
+    let frac_digits: u8 = 0u8
+    let tz_offset_minutes: Option<i16> = .None
+    let tz_neg_zero: bool = false
+
+    // Optional MM
+    if pos < n && ts_is_digit(bytes[pos]) {
+        let m: u8 = parse_2digits(bytes, pos)?
+        if m < 1u8 || m > 12u8 { fail .InvalidTimestamp { at: pos } }
+        month = .Some(m)
+        pos += 2u64
+
+        // Optional DD
+        if pos < n && ts_is_digit(bytes[pos]) {
+            let d: u8 = parse_2digits(bytes, pos)?
+            let max_d: u8 = days_in_month(year, m)
+            if d < 1u8 || d > max_d { fail .InvalidTimestamp { at: pos } }
+            day = .Some(d)
+            pos += 2u64
+
+            // Optional HH
+            if pos < n && ts_is_digit(bytes[pos]) {
+                let hh: u8 = parse_2digits(bytes, pos)?
+                if hh > 23u8 { fail .InvalidTimestamp { at: pos } }
+                hour = .Some(hh)
+                pos += 2u64
+
+                // Optional MM (minutes)
+                if pos < n && ts_is_digit(bytes[pos]) {
+                    let mm: u8 = parse_2digits(bytes, pos)?
+                    if mm > 59u8 { fail .InvalidTimestamp { at: pos } }
+                    minute = .Some(mm)
+                    pos += 2u64
+
+                    // Optional SS (seconds)
+                    if pos < n && ts_is_digit(bytes[pos]) {
+                        let ss: u8 = parse_2digits(bytes, pos)?
+                        if ss > 59u8 { fail .InvalidTimestamp { at: pos } }
+                        second = .Some(ss)
+                        pos += 2u64
+
+                        // Optional `.S` .. `.SSSS` (1..=4 fractional digits)
+                        if pos < n && bytes[pos] == 46u8 {
+                            pos += 1u64
+                            let f_start: u64 = pos
+                            let fv: u16 = 0u16
+                            let fd: u8 = 0u8
+                            while pos < n && ts_is_digit(bytes[pos]) {
+                                if fd >= 4u8 { fail .InvalidTimestamp { at: pos } }
+                                fv = fv * 10u16 + (bytes[pos] - 48u8).to_u16()
+                                fd += 1u8
+                                pos += 1u64
+                            }
+                            if fd == 0u8 { fail .InvalidTimestamp { at: f_start } }
+                            frac_value = fv
+                            frac_digits = fd
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional timezone `[+|-]HHMM`
+    if pos < n && (bytes[pos] == 43u8 || bytes[pos] == 45u8) {
+        let is_neg: bool = bytes[pos] == 45u8
+        let tz_start: u64 = pos
+        pos += 1u64
+        if pos + 4u64 != n { fail .InvalidTimestamp { at: tz_start } }
+        let tz_h: u8 = parse_2digits(bytes, pos)?
+        let tz_m: u8 = parse_2digits(bytes, pos + 2u64)?
+        if tz_h > 23u8 || tz_m > 59u8 { fail .InvalidTimestamp { at: tz_start } }
+        let total: i16 = tz_h.to_i16() * 60i16 + tz_m.to_i16()
+        if is_neg {
+            tz_offset_minutes = .Some(-total)
+            tz_neg_zero = total == 0i16
+        } else {
+            tz_offset_minutes = .Some(total)
+            tz_neg_zero = false
+        }
+        pos += 4u64
+    }
+
+    if pos != n { fail .InvalidTimestamp { at: pos } }
+
+    Hl7Timestamp {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        frac_value,
+        frac_digits,
+        tz_offset_minutes,
+        tz_neg_zero,
+    }
+}
+
+/// Parse and strictly validate an HL7 v2.x timestamp string.
+@inline
+pub fn Hl7Timestamp.parse(s: str) -> Hl7Timestamp fails { Hl7Error } {
+    Hl7Timestamp.parse_bytes(s)?
+}
+
+/// Zero-allocation validator for HL7 v2.x timestamps.
+pub fn is_valid_hl7_timestamp(bytes: [u8]) -> bool {
+    let r: Result<Hl7Timestamp, Hl7Error> = try Hl7Timestamp.parse_bytes(bytes)
+    r.is_ok()
+}
+
+priv fn push_2digits(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(48u8 + (v / 10u8))
+    out.push_byte(48u8 + (v % 10u8))
+}
+
+priv fn push_4digits(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(48u8 + ((v / 1000u16) % 10u16).to_u8())
+    out.push_byte(48u8 + ((v / 100u16) % 10u16).to_u8())
+    out.push_byte(48u8 + ((v / 10u16) % 10u16).to_u8())
+    out.push_byte(48u8 + (v % 10u16).to_u8())
+}
+
+/// Format an `Hl7Timestamp` canonically (`YYYY[MM[DD[HH[MM[SS[.SSSS]]]]]][±ZZZZ]`).
+pub fn Hl7Timestamp.format(ts: Hl7Timestamp) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    push_4digits(mut out, ts.year)
+    if ts.month is .Some(m) {
+        push_2digits(mut out, m)
+        if ts.day is .Some(d) {
+            push_2digits(mut out, d)
+            if ts.hour is .Some(hh) {
+                push_2digits(mut out, hh)
+                if ts.minute is .Some(mm) {
+                    push_2digits(mut out, mm)
+                    if ts.second is .Some(ss) {
+                        push_2digits(mut out, ss)
+                        if ts.frac_digits > 0u8 && ts.frac_digits <= 4u8 {
+                            out.push_byte(46u8)
+                            let fv: u16 = ts.frac_value
+                            if ts.frac_digits == 1u8 {
+                                out.push_byte(48u8 + (fv % 10u16).to_u8())
+                            } else if ts.frac_digits == 2u8 {
+                                push_2digits(mut out, (fv % 100u16).to_u8())
+                            } else if ts.frac_digits == 3u8 {
+                                out.push_byte(48u8 + ((fv / 100u16) % 10u16).to_u8())
+                                push_2digits(mut out, (fv % 100u16).to_u8())
+                            } else {
+                                push_4digits(mut out, fv)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ts.tz_offset_minutes is .Some(off) {
+        let neg: bool = off < 0i16 || (off == 0i16 && ts.tz_neg_zero)
+        let abs_m: u16 = if off < 0i16 { (-off).to_u16() } else { off.to_u16() }
+        out.push_byte(if neg { 45u8 } else { 43u8 })
+        push_2digits(mut out, (abs_m / 60u16).to_u8())
+        push_2digits(mut out, (abs_m % 60u16).to_u8())
+    }
+    out.to_str() ?? ""
+}
+
+// --- Clinical Composite Datatypes ---
+
+/// HL7 `MSG` Message Type (`MSH-9`: `ADT^A01^ADT_A01`).
+@derive(Eq, Show)
+pub struct MessageType {
+    /// Message Code (`MSH-9.1`, e.g. `"ADT"`, `"ORU"`, `"ORM"`, `"ACK"`).
+    pub message_code: str,
+    /// Trigger Event (`MSH-9.2`, e.g. `"A01"`, `"R01"`, `"O01"`).
+    pub trigger_event: str,
+    /// Message Structure (`MSH-9.3`, e.g. `"ADT_A01"`, `"ORU_R01"`).
+    pub message_structure: str,
+}
+
+/// HL7 `CX` Extended Composite ID with Check Digit (used in `PID-3`).
+@derive(Eq, Show)
+pub struct ExtendedCompositeId {
+    /// ID Number (`CX.1`, e.g. MRN `"123456"`).
+    pub id_number: str,
+    /// Check Digit (`CX.2`).
+    pub check_digit: str,
+    /// Check Digit Scheme (`CX.3`).
+    pub check_digit_scheme: str,
+    /// Assigning Authority (`CX.4`, e.g. `"HOSP"`).
+    pub assigning_authority: str,
+    /// Identifier Type Code (`CX.5`, e.g. `"MR"`, `"SS"`, `"PI"`, `"NI"`).
+    pub identifier_type_code: str,
+    /// Assigning Facility (`CX.6`).
+    pub assigning_facility: str,
+}
+
+/// HL7 `XPN` Extended Person Name (used in `PID-5`).
+@derive(Eq, Show)
+pub struct ExtendedPersonName {
+    /// Family Name / Surname (`XPN.1`).
+    pub family_name: str,
+    /// Given Name / First Name (`XPN.2`).
+    pub given_name: str,
+    /// Second / Middle Name or Initial (`XPN.3`).
+    pub middle_name: str,
+    /// Suffix (`XPN.4`, e.g. `"JR"`, `"III"`).
+    pub suffix: str,
+    /// Prefix (`XPN.5`, e.g. `"DR"`, `"MS"`).
+    pub prefix: str,
+    /// Degree (`XPN.6`, e.g. `"MD"`, `"PHD"`).
+    pub degree: str,
+    /// Name Type Code (`XPN.7`, e.g. `"L"` Legal, `"A"` Alias).
+    pub name_type_code: str,
+}
+
+/// HL7 `XAD` Extended Address (used in `PID-11`).
+@derive(Eq, Show)
+pub struct ExtendedAddress {
+    /// Street Address (`XAD.1`).
+    pub street_address: str,
+    /// Other Designation / Apt (`XAD.2`).
+    pub other_designation: str,
+    /// City (`XAD.3`).
+    pub city: str,
+    /// State or Province (`XAD.4`).
+    pub state_or_province: str,
+    /// Zip or Postal Code (`XAD.5`).
+    pub zip_or_postal_code: str,
+    /// Country (`XAD.6`).
+    pub country: str,
+    /// Address Type (`XAD.7`, e.g. `"H"` Home, `"B"` Business).
+    pub address_type: str,
+}
+
+/// HL7 `XTN` Extended Telecommunication Number (used in `PID-13`, `PID-14`).
+@derive(Eq, Show)
+pub struct ExtendedTelecom {
+    /// Formatted telephone number (`XTN.1`, e.g. `"(555)555-0199"`).
+    pub telephone_number: str,
+    /// Telecommunication Use Code (`XTN.2`, e.g. `"PRN"`, `"WPN"`).
+    pub use_code: str,
+    /// Telecommunication Equipment Type (`XTN.3`, e.g. `"PH"`, `"CP"`, `"Internet"`).
+    pub equipment_type: str,
+    /// Email Address (`XTN.4`).
+    pub email: str,
+}
+
+/// HL7 `CE` / `CWE` Coded Element (used in `OBR-4`, `OBX-3`, `OBX-6`, `MSA-6`, `ERR-3`).
+@derive(Eq, Show)
+pub struct CodedElement {
+    /// Code identifier (`CE.1`, e.g. LOINC `"718-7"`).
+    pub identifier: str,
+    /// Display text (`CE.2`, e.g. `"Hemoglobin"`).
+    pub text: str,
+    /// Coding system (`CE.3`, e.g. `"LN"`, `"SCT"`, `"HL70357"`).
+    pub coding_system: str,
+    /// Alternate identifier (`CE.4`).
+    pub alt_identifier: str,
+    /// Alternate text (`CE.5`).
+    pub alt_text: str,
+    /// Alternate coding system (`CE.6`).
+    pub alt_coding_system: str,
+}
+
+/// HL7 `PL` Person Location (used in `PV1-3`).
+@derive(Eq, Show)
+pub struct PersonLocation {
+    /// Point of Care / Ward (`PL.1`, e.g. `"ICU"`, `"4WEST"`).
+    pub point_of_care: str,
+    /// Room (`PL.2`).
+    pub room: str,
+    /// Bed (`PL.3`).
+    pub bed: str,
+    /// Facility (`PL.4`).
+    pub facility: str,
+    /// Location Status (`PL.5`).
+    pub location_status: str,
+    /// Person Location Type (`PL.6`).
+    pub person_location_type: str,
+    /// Building (`PL.7`).
+    pub building: str,
+    /// Floor (`PL.8`).
+    pub floor: str,
+}
+
+/// HL7 `XCN` Extended Composite ID Number and Name for Persons (used in `PV1-7`, `OBR-16`).
+@derive(Eq, Show)
+pub struct ExtendedCompositeNameId {
+    /// Provider ID (`XCN.1`, e.g. NPI).
+    pub id_number: str,
+    /// Family Name (`XCN.2`).
+    pub family_name: str,
+    /// Given Name (`XCN.3`).
+    pub given_name: str,
+    /// Middle Name (`XCN.4`).
+    pub middle_name: str,
+    /// Suffix (`XCN.5`).
+    pub suffix: str,
+    /// Prefix (`XCN.6`).
+    pub prefix: str,
+    /// Degree (`XCN.7`).
+    pub degree: str,
+}
+
+priv fn parse_ts_opt(raw: str) -> Option<Hl7Timestamp> {
+    if raw.is_empty() || raw == "\"\"" { return .None }
+    (try Hl7Timestamp.parse(raw)).ok()
+}
+
+priv fn parse_coded_element(rep: Repetition, enc: EncodingChars) -> CodedElement {
+    CodedElement {
+        identifier: rep.component_unescaped(1u64, enc),
+        text: rep.component_unescaped(2u64, enc),
+        coding_system: rep.component_unescaped(3u64, enc),
+        alt_identifier: rep.component_unescaped(4u64, enc),
+        alt_text: rep.component_unescaped(5u64, enc),
+        alt_coding_system: rep.component_unescaped(6u64, enc),
+    }
+}
+
+priv fn field_coded_element(seg: Segment, field_1based: u64, enc: EncodingChars) -> CodedElement {
+    if seg.field(field_1based) is .Some(f) {
+        if f.repetition(1u64) is .Some(r) {
+            return parse_coded_element(r, enc)
+        }
+    }
+    CodedElement {
+        identifier: "",
+        text: "",
+        coding_system: "",
+        alt_identifier: "",
+        alt_text: "",
+        alt_coding_system: "",
+    }
+}
+
+priv fn parse_xcn_list(seg: Segment, field_1based: u64, enc: EncodingChars) -> Vec<ExtendedCompositeNameId> {
+    let out: Vec<ExtendedCompositeNameId> = Vec.new<ExtendedCompositeNameId>()
+    if seg.field(field_1based) is .Some(f) {
+        if f.is_empty() || f.is_explicit_null() { return out }
+        for i in 0u64..f.repetitions.len() {
+            if f.repetitions.get_view(i) is .Some(r) {
+                if !r.is_empty() && !r.is_explicit_null() {
+                    out.push(ExtendedCompositeNameId {
+                        id_number: r.component_unescaped(1u64, enc),
+                        family_name: r.component_unescaped(2u64, enc),
+                        given_name: r.component_unescaped(3u64, enc),
+                        middle_name: r.component_unescaped(4u64, enc),
+                        suffix: r.component_unescaped(5u64, enc),
+                        prefix: r.component_unescaped(6u64, enc),
+                        degree: r.component_unescaped(7u64, enc),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_xtn_list(seg: Segment, field_1based: u64, enc: EncodingChars) -> Vec<ExtendedTelecom> {
+    let out: Vec<ExtendedTelecom> = Vec.new<ExtendedTelecom>()
+    if seg.field(field_1based) is .Some(f) {
+        if f.is_empty() || f.is_explicit_null() { return out }
+        for i in 0u64..f.repetitions.len() {
+            if f.repetitions.get_view(i) is .Some(r) {
+                if !r.is_empty() && !r.is_explicit_null() {
+                    out.push(ExtendedTelecom {
+                        telephone_number: r.component_unescaped(1u64, enc),
+                        use_code: r.component_unescaped(2u64, enc),
+                        equipment_type: r.component_unescaped(3u64, enc),
+                        email: r.component_unescaped(4u64, enc),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- Typed Clinical Segments ---
+
+/// Typed view of an HL7 `MSH` (Message Header) segment.
+@derive(Eq, Show)
+pub struct MshSegment {
+    /// Dynamic encoding characters (`MSH-1` & `MSH-2`).
+    pub encoding: EncodingChars,
+    /// Sending Application (`MSH-3`).
+    pub sending_application: str,
+    /// Sending Facility (`MSH-4`).
+    pub sending_facility: str,
+    /// Receiving Application (`MSH-5`).
+    pub receiving_application: str,
+    /// Receiving Facility (`MSH-6`).
+    pub receiving_facility: str,
+    /// Raw Date/Time of Message (`MSH-7`).
+    pub timestamp_raw: str,
+    /// Strictly parsed `Hl7Timestamp` of `MSH-7`, if present and valid.
+    pub timestamp: Option<Hl7Timestamp>,
+    /// Security (`MSH-8`).
+    pub security: str,
+    /// Message Type (`MSH-9`: code, trigger event, structure).
+    pub message_type: MessageType,
+    /// Message Control ID (`MSH-10`).
+    pub message_control_id: str,
+    /// Processing ID (`MSH-11`, e.g. `"P"`, `"T"`, `"D"`).
+    pub processing_id: str,
+    /// Version ID (`MSH-12`, e.g. `"2.5.1"`, `"2.3"`, `"2.8"`).
+    pub version_id: str,
+    /// Sequence Number (`MSH-13`).
+    pub sequence_number: str,
+    /// Accept Acknowledgment Type (`MSH-15`).
+    pub accept_ack_type: str,
+    /// Application Acknowledgment Type (`MSH-16`).
+    pub app_ack_type: str,
+    /// Country Code (`MSH-17`).
+    pub country_code: str,
+    /// Character Set (`MSH-18`).
+    pub character_set: str,
+}
+
+/// Extract a typed `MshSegment` from a raw `Segment` (must have ID `"MSH"`).
+pub fn MshSegment.from_segment(seg: Segment, enc: EncodingChars) -> MshSegment fails { Hl7Error } {
+    if !seg.is_id("MSH") { fail .MissingSegment }
+    let ts_raw: str = seg.field_unescaped(7u64, enc)
+    let msg_code: str = if seg.field(9u64) is .Some(f) { f.component_unescaped(1u64, enc) } else { "" }
+    let trigger: str = if seg.field(9u64) is .Some(f) { f.component_unescaped(2u64, enc) } else { "" }
+    let structure: str = if seg.field(9u64) is .Some(f) { f.component_unescaped(3u64, enc) } else { "" }
+
+    MshSegment {
+        encoding: enc,
+        sending_application: seg.field_unescaped(3u64, enc),
+        sending_facility: seg.field_unescaped(4u64, enc),
+        receiving_application: seg.field_unescaped(5u64, enc),
+        receiving_facility: seg.field_unescaped(6u64, enc),
+        timestamp_raw: ts_raw.clone(),
+        timestamp: parse_ts_opt(ts_raw),
+        security: seg.field_unescaped(8u64, enc),
+        message_type: MessageType {
+            message_code: msg_code,
+            trigger_event: trigger,
+            message_structure: structure,
+        },
+        message_control_id: seg.field_unescaped(10u64, enc),
+        processing_id: seg.field_unescaped(11u64, enc),
+        version_id: seg.field_unescaped(12u64, enc),
+        sequence_number: seg.field_unescaped(13u64, enc),
+        accept_ack_type: seg.field_unescaped(15u64, enc),
+        app_ack_type: seg.field_unescaped(16u64, enc),
+        country_code: seg.field_unescaped(17u64, enc),
+        character_set: seg.field_unescaped(18u64, enc),
+    }
+}
+
+/// Extract the typed `MshSegment` from `msg`.
+pub fn Message.msh(msg: Message) -> MshSegment fails { Hl7Error } {
+    let .Some(seg) = msg.segment("MSH") else { fail .MissingSegment }
+    MshSegment.from_segment(seg, msg.encoding)?
+}
+
+/// Typed view of an HL7 `PID` (Patient Identification) segment.
+@derive(Eq, Show)
+pub struct PidSegment {
+    /// Set ID (`PID-1`).
+    pub set_id: str,
+    /// Patient ID — legacy/external (`PID-2`).
+    pub patient_id: str,
+    /// Patient Identifier List (`PID-3`, repeating `CX`).
+    pub patient_id_list: Vec<ExtendedCompositeId>,
+    /// Alternate Patient ID (`PID-4`).
+    pub alternate_patient_id: str,
+    /// Patient Name (`PID-5`, repeating `XPN`).
+    pub patient_names: Vec<ExtendedPersonName>,
+    /// Mother's Maiden Name (`PID-6`).
+    pub mothers_maiden_name: str,
+    /// Raw Date/Time of Birth (`PID-7`).
+    pub date_of_birth_raw: str,
+    /// Strictly parsed `Hl7Timestamp` of `PID-7`, if present and valid.
+    pub date_of_birth: Option<Hl7Timestamp>,
+    /// Administrative Sex (`PID-8`, e.g. `"M"`, `"F"`, `"O"`, `"U"`).
+    pub administrative_sex: str,
+    /// Race (`PID-10`).
+    pub race: str,
+    /// Patient Address (`PID-11`, repeating `XAD`).
+    pub addresses: Vec<ExtendedAddress>,
+    /// Phone Number — Home (`PID-13`, repeating `XTN`).
+    pub phone_home: Vec<ExtendedTelecom>,
+    /// Phone Number — Business (`PID-14`, repeating `XTN`).
+    pub phone_business: Vec<ExtendedTelecom>,
+    /// Primary Language (`PID-15`).
+    pub primary_language: str,
+    /// Marital Status (`PID-16`).
+    pub marital_status: str,
+    /// Patient Account Number (`PID-18`).
+    pub account_number: str,
+    /// SSN Number — Patient (`PID-19`).
+    pub ssn: str,
+}
+
+/// Extract a typed `PidSegment` from a raw `Segment` (must have ID `"PID"`).
+pub fn PidSegment.from_segment(seg: Segment, enc: EncodingChars) -> PidSegment fails { Hl7Error } {
+    if !seg.is_id("PID") { fail .MissingSegment }
+
+    let ids: Vec<ExtendedCompositeId> = Vec.new<ExtendedCompositeId>()
+    if seg.field(3u64) is .Some(f3) {
+        if !f3.is_empty() && !f3.is_explicit_null() {
+            for i in 0u64..f3.repetitions.len() {
+                if f3.repetitions.get_view(i) is .Some(r) {
+                    if !r.is_empty() && !r.is_explicit_null() {
+                        ids.push(ExtendedCompositeId {
+                            id_number: r.component_unescaped(1u64, enc),
+                            check_digit: r.component_unescaped(2u64, enc),
+                            check_digit_scheme: r.component_unescaped(3u64, enc),
+                            assigning_authority: r.component_unescaped(4u64, enc),
+                            identifier_type_code: r.component_unescaped(5u64, enc),
+                            assigning_facility: r.component_unescaped(6u64, enc),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let names: Vec<ExtendedPersonName> = Vec.new<ExtendedPersonName>()
+    if seg.field(5u64) is .Some(f5) {
+        if !f5.is_empty() && !f5.is_explicit_null() {
+            for i in 0u64..f5.repetitions.len() {
+                if f5.repetitions.get_view(i) is .Some(r) {
+                    if !r.is_empty() && !r.is_explicit_null() {
+                        names.push(ExtendedPersonName {
+                            family_name: r.component_unescaped(1u64, enc),
+                            given_name: r.component_unescaped(2u64, enc),
+                            middle_name: r.component_unescaped(3u64, enc),
+                            suffix: r.component_unescaped(4u64, enc),
+                            prefix: r.component_unescaped(5u64, enc),
+                            degree: r.component_unescaped(6u64, enc),
+                            name_type_code: r.component_unescaped(7u64, enc),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let addrs: Vec<ExtendedAddress> = Vec.new<ExtendedAddress>()
+    if seg.field(11u64) is .Some(f11) {
+        if !f11.is_empty() && !f11.is_explicit_null() {
+            for i in 0u64..f11.repetitions.len() {
+                if f11.repetitions.get_view(i) is .Some(r) {
+                    if !r.is_empty() && !r.is_explicit_null() {
+                        addrs.push(ExtendedAddress {
+                            street_address: r.component_unescaped(1u64, enc),
+                            other_designation: r.component_unescaped(2u64, enc),
+                            city: r.component_unescaped(3u64, enc),
+                            state_or_province: r.component_unescaped(4u64, enc),
+                            zip_or_postal_code: r.component_unescaped(5u64, enc),
+                            country: r.component_unescaped(6u64, enc),
+                            address_type: r.component_unescaped(7u64, enc),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let dob_raw: str = seg.field_unescaped(7u64, enc)
+
+    PidSegment {
+        set_id: seg.field_unescaped(1u64, enc),
+        patient_id: seg.field_unescaped(2u64, enc),
+        patient_id_list: ids,
+        alternate_patient_id: seg.field_unescaped(4u64, enc),
+        patient_names: names,
+        mothers_maiden_name: seg.field_unescaped(6u64, enc),
+        date_of_birth_raw: dob_raw.clone(),
+        date_of_birth: parse_ts_opt(dob_raw),
+        administrative_sex: seg.field_unescaped(8u64, enc),
+        race: seg.field_unescaped(10u64, enc),
+        addresses: addrs,
+        phone_home: parse_xtn_list(seg, 13u64, enc),
+        phone_business: parse_xtn_list(seg, 14u64, enc),
+        primary_language: seg.field_unescaped(15u64, enc),
+        marital_status: seg.field_unescaped(16u64, enc),
+        account_number: seg.field_unescaped(18u64, enc),
+        ssn: seg.field_unescaped(19u64, enc),
+    }
+}
+
+/// Return the primary (first) patient name in `PID-5`, if present.
+pub fn PidSegment.primary_name(pid: PidSegment) -> Option<ExtendedPersonName> {
+    pid.patient_names.get_cloned(0u64)
+}
+
+/// Return the primary (first) patient identifier in `PID-3`, if present.
+pub fn PidSegment.primary_id(pid: PidSegment) -> Option<ExtendedCompositeId> {
+    pid.patient_id_list.get_cloned(0u64)
+}
+
+/// Extract the first `PID` segment from `msg`, if present.
+pub fn Message.pid(msg: Message) -> Option<PidSegment> {
+    let .Some(seg) = msg.segment("PID") else { return .None }
+    (try PidSegment.from_segment(seg, msg.encoding)).ok()
+}
+
+/// Typed view of an HL7 `PV1` (Patient Visit) segment.
+@derive(Eq, Show)
+pub struct Pv1Segment {
+    /// Set ID (`PV1-1`).
+    pub set_id: str,
+    /// Patient Class (`PV1-2`: `"I"` Inpatient, `"O"` Outpatient, `"E"` Emergency, `"P"` Preadmit, etc.).
+    pub patient_class: str,
+    /// Assigned Patient Location (`PV1-3`, `PL`).
+    pub assigned_location: PersonLocation,
+    /// Admission Type (`PV1-4`).
+    pub admission_type: str,
+    /// Attending Doctor (`PV1-7`, repeating `XCN`).
+    pub attending_doctor: Vec<ExtendedCompositeNameId>,
+    /// Referring Doctor (`PV1-8`, repeating `XCN`).
+    pub referring_doctor: Vec<ExtendedCompositeNameId>,
+    /// Consulting Doctor (`PV1-9`, repeating `XCN`).
+    pub consulting_doctor: Vec<ExtendedCompositeNameId>,
+    /// Hospital Service (`PV1-10`).
+    pub hospital_service: str,
+    /// Admit Source (`PV1-14`).
+    pub admit_source: str,
+    /// Visit Number (`PV1-19`).
+    pub visit_number: str,
+    /// Raw Admit Date/Time (`PV1-44`).
+    pub admit_datetime_raw: str,
+    /// Parsed Admit Date/Time (`PV1-44`).
+    pub admit_datetime: Option<Hl7Timestamp>,
+    /// Raw Discharge Date/Time (`PV1-45`).
+    pub discharge_datetime_raw: str,
+    /// Parsed Discharge Date/Time (`PV1-45`).
+    pub discharge_datetime: Option<Hl7Timestamp>,
+}
+
+/// Extract a typed `Pv1Segment` from a raw `Segment` (must have ID `"PV1"`).
+pub fn Pv1Segment.from_segment(seg: Segment, enc: EncodingChars) -> Pv1Segment fails { Hl7Error } {
+    if !seg.is_id("PV1") { fail .MissingSegment }
+
+    let loc: PersonLocation = if seg.field(3u64) is .Some(f3) && f3.repetition(1u64) is .Some(r) {
+        PersonLocation {
+            point_of_care: r.component_unescaped(1u64, enc),
+            room: r.component_unescaped(2u64, enc),
+            bed: r.component_unescaped(3u64, enc),
+            facility: r.component_unescaped(4u64, enc),
+            location_status: r.component_unescaped(5u64, enc),
+            person_location_type: r.component_unescaped(6u64, enc),
+            building: r.component_unescaped(7u64, enc),
+            floor: r.component_unescaped(8u64, enc),
+        }
+    } else {
+        PersonLocation {
+            point_of_care: "",
+            room: "",
+            bed: "",
+            facility: "",
+            location_status: "",
+            person_location_type: "",
+            building: "",
+            floor: "",
+        }
+    }
+
+    let admit_raw: str = seg.field_unescaped(44u64, enc)
+    let disch_raw: str = seg.field_unescaped(45u64, enc)
+
+    Pv1Segment {
+        set_id: seg.field_unescaped(1u64, enc),
+        patient_class: seg.field_unescaped(2u64, enc),
+        assigned_location: loc,
+        admission_type: seg.field_unescaped(4u64, enc),
+        attending_doctor: parse_xcn_list(seg, 7u64, enc),
+        referring_doctor: parse_xcn_list(seg, 8u64, enc),
+        consulting_doctor: parse_xcn_list(seg, 9u64, enc),
+        hospital_service: seg.field_unescaped(10u64, enc),
+        admit_source: seg.field_unescaped(14u64, enc),
+        visit_number: seg.field_unescaped(19u64, enc),
+        admit_datetime_raw: admit_raw.clone(),
+        admit_datetime: parse_ts_opt(admit_raw),
+        discharge_datetime_raw: disch_raw.clone(),
+        discharge_datetime: parse_ts_opt(disch_raw),
+    }
+}
+
+/// Extract the first `PV1` segment from `msg`, if present.
+pub fn Message.pv1(msg: Message) -> Option<Pv1Segment> {
+    let .Some(seg) = msg.segment("PV1") else { return .None }
+    (try Pv1Segment.from_segment(seg, msg.encoding)).ok()
+}
+
+/// Typed view of an HL7 `OBR` (Observation Request) segment.
+@derive(Eq, Show)
+pub struct ObrSegment {
+    /// Set ID (`OBR-1`).
+    pub set_id: str,
+    /// Placer Order Number (`OBR-2`).
+    pub placer_order_number: str,
+    /// Filler Order Number (`OBR-3`).
+    pub filler_order_number: str,
+    /// Universal Service Identifier (`OBR-4`, `CE`).
+    pub universal_service_id: CodedElement,
+    /// Priority (`OBR-5`).
+    pub priority: str,
+    /// Raw Requested Date/Time (`OBR-6`).
+    pub requested_datetime_raw: str,
+    /// Parsed Requested Date/Time (`OBR-6`).
+    pub requested_datetime: Option<Hl7Timestamp>,
+    /// Raw Observation Date/Time (`OBR-7`).
+    pub observation_datetime_raw: str,
+    /// Parsed Observation Date/Time (`OBR-7`).
+    pub observation_datetime: Option<Hl7Timestamp>,
+    /// Specimen Received Date/Time (`OBR-14`).
+    pub specimen_received_datetime_raw: str,
+    /// Ordering Provider (`OBR-16`, repeating `XCN`).
+    pub ordering_provider: Vec<ExtendedCompositeNameId>,
+    /// Results Rpt/Status Chng - Date/Time (`OBR-22`).
+    pub results_status_change_raw: str,
+    /// Diagnostic Serv Sect ID (`OBR-24`).
+    pub diagnostic_serv_sect_id: str,
+    /// Result Status (`OBR-25`: `"F"`, `"P"`, `"C"`, `"X"`, etc.).
+    pub result_status: str,
+}
+
+/// Extract a typed `ObrSegment` from a raw `Segment` (must have ID `"OBR"`).
+pub fn ObrSegment.from_segment(seg: Segment, enc: EncodingChars) -> ObrSegment fails { Hl7Error } {
+    if !seg.is_id("OBR") { fail .MissingSegment }
+    let req_raw: str = seg.field_unescaped(6u64, enc)
+    let obs_raw: str = seg.field_unescaped(7u64, enc)
+
+    ObrSegment {
+        set_id: seg.field_unescaped(1u64, enc),
+        placer_order_number: seg.field_unescaped(2u64, enc),
+        filler_order_number: seg.field_unescaped(3u64, enc),
+        universal_service_id: field_coded_element(seg, 4u64, enc),
+        priority: seg.field_unescaped(5u64, enc),
+        requested_datetime_raw: req_raw.clone(),
+        requested_datetime: parse_ts_opt(req_raw),
+        observation_datetime_raw: obs_raw.clone(),
+        observation_datetime: parse_ts_opt(obs_raw),
+        specimen_received_datetime_raw: seg.field_unescaped(14u64, enc),
+        ordering_provider: parse_xcn_list(seg, 16u64, enc),
+        results_status_change_raw: seg.field_unescaped(22u64, enc),
+        diagnostic_serv_sect_id: seg.field_unescaped(24u64, enc),
+        result_status: seg.field_unescaped(25u64, enc),
+    }
+}
+
+/// Extract all `OBR` segments from `msg` in message order.
+pub fn Message.obrs(msg: Message) -> Vec<ObrSegment> {
+    let out: Vec<ObrSegment> = Vec.new<ObrSegment>()
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            if seg.is_id("OBR") {
+                if (try ObrSegment.from_segment(seg, msg.encoding)).ok() is .Some(obr) {
+                    out.push(move obr)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Typed view of an HL7 `OBX` (Observation/Result) segment.
+@derive(Eq, Show)
+pub struct ObxSegment {
+    /// Set ID (`OBX-1`).
+    pub set_id: str,
+    /// Value Type (`OBX-2`: `"NM"`, `"ST"`, `"CE"`, `"TX"`, `"CWE"`, `"FT"`, etc.).
+    pub value_type: str,
+    /// Observation Identifier (`OBX-3`, `CE`).
+    pub observation_id: CodedElement,
+    /// Observation Sub-ID (`OBX-4`).
+    pub observation_sub_id: str,
+    /// Primary Observation Value (`OBX-5`, first repetition unescaped).
+    pub value: str,
+    /// All Observation Value repetitions (`OBX-5`, unescaped).
+    pub values: Vec<str>,
+    /// Units (`OBX-6`, `CE`).
+    pub units: CodedElement,
+    /// References Range (`OBX-7`, e.g. `"4.5-11.0"`).
+    pub reference_range: str,
+    /// Abnormal Flags (`OBX-8`: `"H"`, `"L"`, `"HH"`, `"LL"`, `"N"`, `"A"`, repeating).
+    pub abnormal_flags: Vec<str>,
+    /// Probability (`OBX-9`).
+    pub probability: str,
+    /// Nature of Abnormal Test (`OBX-10`).
+    pub nature_of_abnormal_test: str,
+    /// Observation Result Status (`OBX-11`: `"F"`, `"P"`, `"C"`, `"X"`, `"D"`, etc.).
+    pub result_status: str,
+    /// Raw Date/Time of the Observation (`OBX-14`).
+    pub observation_datetime_raw: str,
+    /// Parsed Date/Time of the Observation (`OBX-14`).
+    pub observation_datetime: Option<Hl7Timestamp>,
+    /// Producer's ID (`OBX-15`).
+    pub producer_id: str,
+    /// Responsible Observer (`OBX-16`).
+    pub responsible_observer: str,
+}
+
+/// Extract a typed `ObxSegment` from a raw `Segment` (must have ID `"OBX"`).
+pub fn ObxSegment.from_segment(seg: Segment, enc: EncodingChars) -> ObxSegment fails { Hl7Error } {
+    if !seg.is_id("OBX") { fail .MissingSegment }
+
+    let values: Vec<str> = Vec.new<str>()
+    if seg.field(5u64) is .Some(f5) {
+        for i in 0u64..f5.repetitions.len() {
+            if f5.repetitions.get_view(i) is .Some(r) {
+                if r.components.len() == 1u64 && r.components[0u64].subcomponents.len() == 1u64 {
+                    values.push(r.component_unescaped(1u64, enc))
+                } else {
+                    values.push(format_repetition(r, enc))
+                }
+            }
+        }
+    }
+    let primary_val: str = values.get_cloned(0u64) ?? ""
+
+    let flags: Vec<str> = Vec.new<str>()
+    if seg.field(8u64) is .Some(f8) {
+        if !f8.is_empty() && !f8.is_explicit_null() {
+            for i in 0u64..f8.repetitions.len() {
+                if f8.repetitions.get_view(i) is .Some(r) {
+                    let fl: str = r.component_unescaped(1u64, enc)
+                    if !fl.is_empty() {
+                        flags.push(fl)
+                    }
+                }
+            }
+        }
+    }
+
+    let obs_ts_raw: str = seg.field_unescaped(14u64, enc)
+
+    ObxSegment {
+        set_id: seg.field_unescaped(1u64, enc),
+        value_type: seg.field_unescaped(2u64, enc),
+        observation_id: field_coded_element(seg, 3u64, enc),
+        observation_sub_id: seg.field_unescaped(4u64, enc),
+        value: primary_val,
+        values,
+        units: field_coded_element(seg, 6u64, enc),
+        reference_range: seg.field_unescaped(7u64, enc),
+        abnormal_flags: flags,
+        probability: seg.field_unescaped(9u64, enc),
+        nature_of_abnormal_test: seg.field_unescaped(10u64, enc),
+        result_status: seg.field_unescaped(11u64, enc),
+        observation_datetime_raw: obs_ts_raw.clone(),
+        observation_datetime: parse_ts_opt(obs_ts_raw),
+        producer_id: seg.field_unescaped(15u64, enc),
+        responsible_observer: seg.field_unescaped(16u64, enc),
+    }
+}
+
+/// Extract all `OBX` segments from `msg` in message order.
+pub fn Message.obxs(msg: Message) -> Vec<ObxSegment> {
+    let out: Vec<ObxSegment> = Vec.new<ObxSegment>()
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            if seg.is_id("OBX") {
+                if (try ObxSegment.from_segment(seg, msg.encoding)).ok() is .Some(obx) {
+                    out.push(move obx)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Typed view of an HL7 `MSA` (Message Acknowledgment) segment.
+@derive(Eq, Show)
+pub struct MsaSegment {
+    /// Raw Acknowledgment Code (`MSA-1`: `"AA"`, `"AE"`, `"AR"`, `"CA"`, `"CE"`, `"CR"`).
+    pub ack_code_raw: str,
+    /// Strongly typed `AckCode`, if `MSA-1` is a valid HL7 Table 0008 acknowledgment code.
+    pub ack_code: Option<AckCode>,
+    /// Message Control ID being acknowledged (`MSA-2`).
+    pub message_control_id: str,
+    /// Text Message (`MSA-3`).
+    pub text_message: str,
+    /// Expected Sequence Number (`MSA-4`).
+    pub expected_sequence_number: str,
+    /// Error Condition (`MSA-6`, `CE`).
+    pub error_condition: CodedElement,
+}
+
+/// Extract a typed `MsaSegment` from a raw `Segment` (must have ID `"MSA"`).
+pub fn MsaSegment.from_segment(seg: Segment, enc: EncodingChars) -> MsaSegment fails { Hl7Error } {
+    if !seg.is_id("MSA") { fail .MissingSegment }
+    let code_raw: str = seg.field_unescaped(1u64, enc)
+    let code_typed: Option<AckCode> = (try AckCode.from_str(code_raw)).ok()
+
+    MsaSegment {
+        ack_code_raw: code_raw,
+        ack_code: code_typed,
+        message_control_id: seg.field_unescaped(2u64, enc),
+        text_message: seg.field_unescaped(3u64, enc),
+        expected_sequence_number: seg.field_unescaped(4u64, enc),
+        error_condition: field_coded_element(seg, 6u64, enc),
+    }
+}
+
+/// Extract the first `MSA` segment from `msg`, if present.
+pub fn Message.msa(msg: Message) -> Option<MsaSegment> {
+    let .Some(seg) = msg.segment("MSA") else { return .None }
+    (try MsaSegment.from_segment(seg, msg.encoding)).ok()
+}
+
+/// Typed view of an HL7 `ERR` (Error) segment (supports both HL7 v2.3/v2.4 `ERR-1` and HL7 v2.5+ `ERR-2..8`).
+@derive(Eq, Show)
+pub struct ErrSegment {
+    /// Legacy Error Code and Location (`ERR-1`, HL7 v2.3/v2.4).
+    pub error_code_and_location: str,
+    /// Error Location (`ERR-2`, HL7 v2.5+, e.g. `PID^1^3`).
+    pub error_location: str,
+    /// HL7 Error Code (`ERR-3`, HL7 Table 0357 `CWE`, e.g. `207^Application internal error^HL70357`).
+    pub hl7_error_code: CodedElement,
+    /// Severity (`ERR-4`: `"E"` Error, `"W"` Warning, `"I"` Information).
+    pub severity: str,
+    /// Application Error Code (`ERR-5`, `CWE`).
+    pub application_error_code: CodedElement,
+    /// Application Error Parameter (`ERR-6`).
+    pub application_error_parameter: str,
+    /// Diagnostic Information (`ERR-7`).
+    pub diagnostic_information: str,
+    /// User Message (`ERR-8`).
+    pub user_message: str,
+}
+
+/// Extract a typed `ErrSegment` from a raw `Segment` (must have ID `"ERR"`).
+pub fn ErrSegment.from_segment(seg: Segment, enc: EncodingChars) -> ErrSegment fails { Hl7Error } {
+    if !seg.is_id("ERR") { fail .MissingSegment }
+
+    ErrSegment {
+        error_code_and_location: seg.field_raw(1u64, enc),
+        error_location: seg.field_raw(2u64, enc),
+        hl7_error_code: field_coded_element(seg, 3u64, enc),
+        severity: seg.field_unescaped(4u64, enc),
+        application_error_code: field_coded_element(seg, 5u64, enc),
+        application_error_parameter: seg.field_unescaped(6u64, enc),
+        diagnostic_information: seg.field_unescaped(7u64, enc),
+        user_message: seg.field_unescaped(8u64, enc),
+    }
+}
+
+/// Extract all `ERR` segments from `msg` in message order.
+pub fn Message.errs(msg: Message) -> Vec<ErrSegment> {
+    let out: Vec<ErrSegment> = Vec.new<ErrSegment>()
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            if seg.is_id("ERR") {
+                if (try ErrSegment.from_segment(seg, msg.encoding)).ok() is .Some(e) {
+                    out.push(move e)
+                }
+            }
+        }
+    }
+    out
+}

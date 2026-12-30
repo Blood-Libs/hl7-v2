@@ -1,0 +1,439 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `next_mllp_frame`, `peek_msh_meta`,
+/// `parse_encoding_chars_at`, and `Hl7Timestamp.parse_bytes`, plus `std.Tape` property & fuzz tests
+/// (escape round-trip, HL7 AST/wire round-trip, MLLP streaming, timestamp round-trip, and arbitrary byte fuzzing).
+namespace hl7_v2
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mllp_and_peek_happy() -> bool fails { Hl7Error } {
+    // 1. MLLP frame scan over a two-frame wire stream (zero heap allocs)
+    let stream: [u8; 40] = [
+        11u8,
+        77u8, 83u8, 72u8, 124u8, 94u8, 126u8, 92u8, 38u8, 124u8, 65u8, 124u8, 66u8, 13u8,
+        28u8, 13u8,
+        11u8,
+        77u8, 83u8, 72u8, 124u8, 94u8, 126u8, 92u8, 38u8, 124u8, 67u8, 124u8, 68u8, 124u8,
+        69u8, 124u8, 70u8, 124u8, 124u8, 124u8, 65u8, 13u8,
+        28u8, 13u8,
+    ]
+    let s1: MllpScan = next_mllp_frame(stream)
+    let ok1: bool = match s1 {
+        .Complete(start, end, next_off) => {
+            let s2: MllpScan = next_mllp_frame(stream[next_off..40u64])
+            let ok2: bool = match s2 {
+                .Complete(st2, en2, nx2) => st2 == 1u64 && en2 == 22u64 && next_off + nx2 == 40u64,
+                _ => false,
+            }
+            start == 1u64 && end == 14u64 && next_off == 16u64 && ok2
+        },
+        _ => false,
+    }
+
+    // 2. Partial MLLP frame (stopped right after 0x1C) returns Incomplete with 0 allocs
+    let partial: MllpScan = next_mllp_frame(stream[0u64..15u64])
+    let ok_partial: bool = partial == .Incomplete
+
+    // 3. Zero-alloc unwrap_mllp view
+    let payload: [u8] = unwrap_mllp(stream[0u64..16u64])?
+    let ok_unwrap: bool = payload.len() == 13u64 && payload[0u64] == 77u8
+
+    // 4. peek_msh_meta on standard, v2.7+ `#`, and custom `#` delimiter headers
+    let msg_std: [u8] = "MSH|^~\\&|EPIC|HOSP|LAB|HOSP|20261230120000||ADT^A01|MSG100|P|2.5.1\rPID|1||99\r"
+    let m1: MshMeta = peek_msh_meta(msg_std)?
+    let ok_m1: bool = m1.encoding == EncodingChars.standard()
+        && m1.message_code.slice_eq(msg_std, "ADT")
+        && m1.trigger_event.slice_eq(msg_std, "A01")
+        && m1.control_id.slice_eq(msg_std, "MSG100")
+        && m1.version_id.slice_eq(msg_std, "2.5.1")
+
+    let msg_v27: [u8] = "MSH|^~\\&#|A|B|C|D|2026||ORU^R01|K9|T|2.7\r"
+    let m2: MshMeta = peek_msh_meta(msg_v27)?
+    let ok_m2: bool = m2.encoding.truncation == .Some(35u8)
+        && m2.message_code.slice_eq(msg_v27, "ORU")
+        && m2.control_id.slice_eq(msg_v27, "K9")
+        && m2.version_id.slice_eq(msg_v27, "2.7")
+
+    let msg_cust: [u8] = "MSH#^~\\&#S#F#R#RF#2026##ACK#C7#P#2.8\r"
+    let m3: MshMeta = peek_msh_meta(msg_cust)?
+    let ok_m3: bool = m3.encoding.field == 35u8
+        && m3.message_code.slice_eq(msg_cust, "ACK")
+        && m3.control_id.slice_eq(msg_cust, "C7")
+        && m3.version_id.slice_eq(msg_cust, "2.8")
+
+    // 5. Strict Hl7Timestamp parser & validator with 0 allocs
+    let ts: Hl7Timestamp = Hl7Timestamp.parse_bytes("20240229235959.1234-0500")?
+    let ok_ts: bool = ts.year == 2024u16
+        && ts.day == .Some(29u8)
+        && ts.frac_value == 1234u16
+        && ts.tz_offset_minutes == .Some(-300i16)
+        && is_valid_hl7_timestamp("202612301500+0000")
+
+    ok1 && ok_partial && ok_unwrap && ok_m1 && ok_m2 && ok_m3 && ok_ts
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mllp_and_peek_error_paths() -> bool {
+    let bad_start: MllpScan = next_mllp_frame("MSH|^~\\&")
+    let nested: [u8; 5] = [11u8, 77u8, 11u8, 28u8, 13u8]
+    let bad_nested: MllpScan = next_mllp_frame(nested)
+    let bad_end_arr: [u8; 4] = [11u8, 77u8, 28u8, 10u8]
+    let bad_end: MllpScan = next_mllp_frame(bad_end_arr)
+
+    let e_empty: Result<MshMeta, Hl7Error> = try peek_msh_meta("")
+    let e_short: Result<MshMeta, Hl7Error> = try peek_msh_meta("MSH|^~")
+    let e_non_msh: Result<MshMeta, Hl7Error> = try peek_msh_meta("PID|1||12345")
+    let e_dup_enc: Result<MshMeta, Hl7Error> = try peek_msh_meta("MSH||~\\&|A|B")
+    let e_ts_bad: bool = !is_valid_hl7_timestamp("20250229120000")
+
+    (bad_start is .Invalid(_))
+        && (bad_nested is .Invalid(_))
+        && (bad_end is .Invalid(_))
+        && e_empty.is_err()
+        && e_short.is_err()
+        && e_non_msh.is_err()
+        && e_dup_enc.is_err()
+        && e_ts_bad
+}
+
+test "budget: next_mllp_frame, unwrap_mllp, peek_msh_meta, and Hl7Timestamp execute with 0 heap allocs" {
+    assert zero_alloc_mllp_and_peek_happy()?
+    assert zero_alloc_mllp_and_peek_error_paths()
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_encoding(mut t: std.Tape) -> EncodingChars {
+    let pool: [u8; 12] = [124u8, 94u8, 126u8, 92u8, 38u8, 35u8, 33u8, 64u8, 36u8, 37u8, 42u8, 59u8]
+    let mode: u64 = t.pick(4u64)
+    if mode == 0u64 {
+        EncodingChars.standard()
+    } else if mode == 1u64 {
+        EncodingChars.standard_v27()
+    } else {
+        // Pick 6 distinct delimiters by stepping through a rotated slice of the pool.
+        let base: u64 = t.pick(12u64)
+        let f: u8 = pool[base % 12u64]
+        let c: u8 = pool[(base + 1u64) % 12u64]
+        let r: u8 = pool[(base + 2u64) % 12u64]
+        let e: u8 = pool[(base + 3u64) % 12u64]
+        let s: u8 = pool[(base + 4u64) % 12u64]
+        let tr: Option<u8> = if mode == 3u64 { .Some(pool[(base + 5u64) % 12u64]) } else { .None }
+        EncodingChars { field: f, component: c, repetition: r, escape: e, subcomponent: s, truncation: tr }
+    }
+}
+
+priv fn draw_text_with_specials(mut t: std.Tape, max_len: u64) -> str {
+    let alpha: [u8] = "abcXYZ 012|^~\\&#!@$%*;\n\r\t"
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    for _ in 0u64..n {
+        let pick_kind: u64 = t.pick(12u64)
+        if pick_kind == 0u64 {
+            // Embed MLLP/control bytes to prove escape_hl7 round-trips all control bytes cleanly.
+            out.push_byte(t.pick(32u64).to_u8())
+        } else if pick_kind == 1u64 {
+            // Embed valid multi-byte UTF-8 ("é" = 0xC3 0xA9 or "μ" = 0xCE 0xBC)
+            if t.pick(2u64) == 0u64 {
+                out.push_str("é")
+            } else {
+                out.push_str("μ")
+            }
+        } else {
+            out.push_byte(alpha[t.pick(alpha.len())])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn draw_token(mut t: std.Tape, alpha: [u8], min_len: u64, max_extra: u64) -> str {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "A"
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_hl7_message(mut t: std.Tape) -> Message {
+    let enc: EncodingChars = draw_encoding(mut t)
+    let seg_ids: [str; 6] = ["PID", "PV1", "OBR", "OBX", "NTE", "Z01"]
+    let safe_alpha: [u8] = "ABCdef012345 -._/+"
+
+    let b: MessageBuilder = MessageBuilder.new_msh_with_encoding(
+        enc,
+        MshHeader {
+            sending_application: draw_token(mut t, safe_alpha, 1u64, 6u64),
+            sending_facility: draw_token(mut t, safe_alpha, 1u64, 6u64),
+            receiving_application: draw_token(mut t, safe_alpha, 1u64, 6u64),
+            receiving_facility: draw_token(mut t, safe_alpha, 1u64, 6u64),
+            timestamp: "20261230120000",
+            message_code: "ORU",
+            trigger_event: "R01",
+            message_structure: "",
+            control_id: "CID${t.pick(9999u64)}",
+            processing_id: "P",
+            version_id: "2.5.1",
+        },
+    )
+
+    let seg_cnt: u64 = 1u64 + t.pick(4u64)
+    for _ in 0u64..seg_cnt {
+        let sid: str = seg_ids[t.pick(6u64)]
+        let _ = (try b.add_segment(sid)).ok()
+        let f_cnt: u64 = 1u64 + t.pick(5u64)
+        for fi in 1u64..=f_cnt {
+            let kind: u64 = t.pick(5u64)
+            if kind == 0u64 {
+                b.set_field(fi, "")
+            } else if kind == 1u64 {
+                b.set_field_null(fi)
+            } else if kind == 2u64 {
+                b.set_field(fi, draw_text_with_specials(mut t, 14u64))
+            } else {
+                let reps: u64 = 1u64 + t.pick(2u64)
+                for ri in 1u64..=reps {
+                    let comps: u64 = 1u64 + t.pick(3u64)
+                    for ci in 1u64..=comps {
+                        let subs: u64 = 1u64 + t.pick(2u64)
+                        for si in 1u64..=subs {
+                            b.set_subcomponent(fi, ri, ci, si, draw_text_with_specials(mut t, 8u64))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    b.build()
+}
+
+// --- Property & Fuzz Tests ---
+
+test "property: escape_hl7 <-> unescape_hl7 lossless round-trip across custom delimiters & UTF-8" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..40u64 {
+        let enc: EncodingChars = draw_encoding(mut t)
+        assert enc.is_valid()
+        let plain: str = draw_text_with_specials(mut t, 32u64)
+        let wire: str = escape_hl7(plain, enc)
+
+        // Escaped output must never contain raw field/component/repetition/subcomponent/CR/LF/MLLP bytes
+        let wb: [u8] = wire
+        for i in 0u64..wb.len() {
+            let b: u8 = wb[i]
+            assert b != enc.field
+            assert b != enc.component
+            assert b != enc.repetition
+            assert b != enc.subcomponent
+            assert b >= 32u8
+            if enc.truncation is .Some(tr) {
+                assert b != tr
+            }
+        }
+
+        assert unescape_hl7_strict(wire, enc)? == plain
+        assert unescape_hl7(wire, enc) == plain
+    }
+}
+
+test "property: format_hl7 -> parse_hl7 lossless AST + wire round-trip + JSON Bridge + ACK" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let endings: [LineEnding; 3] = [.Cr, .CrLf, .Lf]
+    for _ in 0u64..24u64 {
+        let msg: Message = draw_hl7_message(mut t)
+        let le: LineEnding = endings[t.pick(3u64)]
+        let wire: str = format_hl7(msg, le)
+
+        let reparsed: Message = parse_hl7(wire)?
+        assert reparsed == msg
+        assert format_hl7(reparsed, le) == wire
+
+        // Zero-alloc peek_msh_meta always agrees with parsed MSH
+        let meta: MshMeta = peek_msh_meta(wire)?
+        assert meta.encoding == msg.encoding
+        let msh: MshSegment = reparsed.msh()?
+        assert meta.control_id.slice_eq(wire, msh.message_control_id)
+        assert meta.version_id.slice_eq(wire, msh.version_id)
+
+        // JSON bridge always emits valid RFC 8259 JSON object
+        let js: str = to_json(reparsed)
+        assert std.json.Value.parse(js)?.is_object()
+
+        // Automatic ACK always parses cleanly and echoes original control_id
+        let ack: Message = build_ack(reparsed, .AA, "ACK-RT", "20261230120100", .None)?
+        let ack_wire: str = format_hl7(ack, .Cr)
+        let ack_parsed: Message = parse_hl7(ack_wire)?
+        assert ack_parsed == ack
+        let .Some(ack_msa) = ack_parsed.msa() else { assert false; return }
+        assert ack_msa.message_control_id == msh.message_control_id
+    }
+}
+
+test "property: MLLP multi-message stream framing and partial-chunk scanning" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let count: u64 = 1u64 + t.pick(4u64)
+        let originals: Vec<Message> = Vec.with_capacity<Message>(count)
+        let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+
+        for _ in 0u64..count {
+            let m: Message = draw_hl7_message(mut t)
+            let framed: Vec<u8> = format_mllp(m)
+            stream.push_bytes(framed.view_of())
+            originals.push(move m)
+        }
+
+        // Streaming scan matches exact frame count and payloads
+        let decoded: Vec<Message> = parse_mllp_stream(stream.view_of())?
+        assert decoded.len() == count
+        for i in 0u64..count {
+            assert decoded[i] == originals[i]
+        }
+
+        // Truncating the stream anywhere inside the first frame produces Incomplete
+        let raw_s: [u8] = stream.view_of()
+        if next_mllp_frame(raw_s) is .Complete(_, _, first_next) {
+            if first_next > 1u64 {
+                let cut: u64 = t.pick(first_next)
+                assert next_mllp_frame(raw_s[0u64..cut]) == .Incomplete
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "property: Hl7Timestamp lossless format <-> parse round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..40u64 {
+        let year: u16 = (1900u64 + t.pick(200u64)).to_u16()
+        let prec: u64 = t.pick(7u64)
+        let month: Option<u8> = if prec >= 1u64 { .Some((1u64 + t.pick(12u64)).to_u8()) } else { .None }
+        let day: Option<u8> = if prec >= 2u64 {
+            let max_d: u8 = days_in_month(year, month ?? 1u8)
+            .Some((1u64 + t.pick(max_d.to_u64())).to_u8())
+        } else {
+            .None
+        }
+        let hour: Option<u8> = if prec >= 3u64 { .Some(t.pick(24u64).to_u8()) } else { .None }
+        let minute: Option<u8> = if prec >= 4u64 { .Some(t.pick(60u64).to_u8()) } else { .None }
+        let second: Option<u8> = if prec >= 5u64 { .Some(t.pick(60u64).to_u8()) } else { .None }
+        let frac_digits: u8 = if prec == 6u64 { (1u64 + t.pick(4u64)).to_u8() } else { 0u8 }
+        let frac_mod: u64 = match frac_digits {
+            1u8 => 10u64,
+            2u8 => 100u64,
+            3u8 => 1000u64,
+            4u8 => 10000u64,
+            _ => 1u64,
+        }
+        let frac_value: u16 = if frac_digits == 0u8 { 0u16 } else { t.pick(frac_mod).to_u16() }
+
+        let tz_mode: u64 = t.pick(4u64)
+        let tz_offset_minutes: Option<i16> = if tz_mode == 0u64 {
+            .None
+        } else if tz_mode == 1u64 {
+            .Some(0i16)
+        } else {
+            let h: i16 = t.pick(24u64).to_i16()
+            let m: i16 = t.pick(60u64).to_i16()
+            let tot: i16 = h * 60i16 + m
+            if tz_mode == 2u64 { .Some(tot) } else { .Some(-tot) }
+        }
+        let tz_neg_zero: bool = tz_mode == 1u64 || (tz_mode == 3u64 && tz_offset_minutes == .Some(0i16))
+
+        let ts: Hl7Timestamp = Hl7Timestamp {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            frac_value,
+            frac_digits,
+            tz_offset_minutes,
+            tz_neg_zero,
+        }
+        let wire: str = ts.format()
+        assert is_valid_hl7_timestamp(wire)
+        let reparsed: Hl7Timestamp = Hl7Timestamp.parse(wire)?
+        assert reparsed == ts
+        assert reparsed.format() == wire
+    }
+}
+
+test "fuzz: arbitrary raw bytes never trap on any hl7_v2 parser, framer, escape codec, or query parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let prefixes: [str; 7] = [
+        "",
+        "MSH|^~\\&|",
+        "MSH#^~\\&#",
+        "FHS|^~\\&|",
+        "\u{000B}MSH|^~\\&|",
+        "2026",
+        "PID",
+    ]
+    let std_enc: EncodingChars = EncodingChars.standard()
+
+    for _ in 0u64..40u64 {
+        let pfx: str = prefixes[t.pick(7u64)]
+        let raw_tail: Vec<u8> = draw_bytes(mut t, 64u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pfx.len() + raw_tail.len())
+        buf.push_str(pfx)
+        buf.push_bytes(raw_tail.view_of())
+        let s: [u8] = buf.view_of()
+
+        let scan: MllpScan = next_mllp_frame(s)
+        assert (scan is .Complete(_, _, _)) || (scan is .Incomplete) || (scan is .Invalid(_))
+
+        let r_unw: Result<[u8], Hl7Error> = try unwrap_mllp(s)
+        assert r_unw.is_ok() || r_unw.is_err()
+
+        let r_spl: Result<Vec<Vec<u8>>, Hl7Error> = try split_mllp_frames(s)
+        assert r_spl.is_ok() || r_spl.is_err()
+
+        let r_peek: Result<MshMeta, Hl7Error> = try peek_msh_meta(s)
+        assert r_peek.is_ok() || r_peek.is_err()
+
+        let r_msg: Result<Message, Hl7Error> = try parse_hl7_bytes(s)
+        assert r_msg.is_ok() || r_msg.is_err()
+
+        let r_strict: Result<Message, Hl7Error> = try parse_hl7_bytes_with(s, ParseOptions.strict())
+        assert r_strict.is_ok() || r_strict.is_err()
+
+        let r_mllp_msg: Result<Message, Hl7Error> = try parse_mllp_message(s)
+        assert r_mllp_msg.is_ok() || r_mllp_msg.is_err()
+
+        let r_mllp_st: Result<Vec<Message>, Hl7Error> = try parse_mllp_stream(s)
+        assert r_mllp_st.is_ok() || r_mllp_st.is_err()
+
+        let r_ts: Result<Hl7Timestamp, Hl7Error> = try Hl7Timestamp.parse_bytes(s)
+        assert is_valid_hl7_timestamp(s) == r_ts.is_ok()
+
+        let r_ub: Result<Vec<u8>, Hl7Error> = try unescape_hl7_bytes(s, std_enc, true)
+        assert r_ub.is_ok() || r_ub.is_err()
+
+        let r_ub_len: Result<Vec<u8>, Hl7Error> = try unescape_hl7_bytes(s, std_enc, false)
+        assert r_ub_len.is_ok()
+
+        if std.bytes.is_valid_utf8(s) {
+            let txt: str = std.text.from_utf8_slice(s) ?? ""
+            let _ = unescape_hl7(txt, std_enc)
+            let r_tok: Result<Vec<Hl7TextToken>, Hl7Error> = try tokenize_hl7_escapes(txt, std_enc)
+            assert r_tok.is_ok() || r_tok.is_err()
+            let r_qp: Result<QueryPath, Hl7Error> = try parse_query_path(txt)
+            assert r_qp.is_ok() || r_qp.is_err()
+            let r_bat: Result<Hl7Batch, Hl7Error> = try parse_hl7_batch(txt)
+            assert r_bat.is_ok() || r_bat.is_err()
+        }
+    }
+}

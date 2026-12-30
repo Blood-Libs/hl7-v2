@@ -1,0 +1,409 @@
+/// Fluent HL7 v2.x `MessageBuilder` and RFC 8259 JSON Bridge (`to_json`) via `std.json.Writer`.
+namespace hl7_v2
+
+/// Named header fields for constructing an HL7 `MSH` segment via `MessageBuilder.new_msh`.
+@derive(Eq, Show)
+pub struct MshHeader {
+    /// Sending Application (`MSH-3`).
+    pub sending_application: str = "",
+    /// Sending Facility (`MSH-4`).
+    pub sending_facility: str = "",
+    /// Receiving Application (`MSH-5`).
+    pub receiving_application: str = "",
+    /// Receiving Facility (`MSH-6`).
+    pub receiving_facility: str = "",
+    /// Date/Time of Message (`MSH-7`, HL7 TS format).
+    pub timestamp: str = "",
+    /// Message Code (`MSH-9.1`, e.g. `"ADT"`, `"ORU"`, `"ORM"`, `"ACK"`).
+    pub message_code: str = "",
+    /// Trigger Event (`MSH-9.2`, e.g. `"A01"`, `"R01"`, `"O01"`).
+    pub trigger_event: str = "",
+    /// Optional Message Structure (`MSH-9.3`, e.g. `"ADT_A01"`, `"ACK"`).
+    pub message_structure: str = "",
+    /// Message Control ID (`MSH-10`).
+    pub control_id: str = "",
+    /// Processing ID (`MSH-11`, default `"P"` Production).
+    pub processing_id: str = "P",
+    /// HL7 Version ID (`MSH-12`, default `"2.5.1"`).
+    pub version_id: str = "2.5.1",
+}
+
+/// Fluent incremental HL7 v2.x message builder with automatic delimiter escaping and 1-based field addressing.
+pub struct MessageBuilder {
+    priv encoding: EncodingChars,
+    priv segments: Vec<Segment>,
+    priv current_seg: u64,
+}
+
+priv fn make_msh_segment(enc: EncodingChars, header: MshHeader) -> Segment {
+    let fields: Vec<Field> = Vec.with_capacity<Field>(12u64)
+    // MSH-1 & MSH-2 are literal encoding declarations (never escaped).
+    fields.push(Field.from_raw(enc.field_str()))
+    fields.push(Field.from_raw(enc.msh2_str()))
+    fields.push(Field.from_raw(escape_hl7(header.sending_application, enc)))
+    fields.push(Field.from_raw(escape_hl7(header.sending_facility, enc)))
+    fields.push(Field.from_raw(escape_hl7(header.receiving_application, enc)))
+    fields.push(Field.from_raw(escape_hl7(header.receiving_facility, enc)))
+    fields.push(Field.from_raw(escape_hl7(header.timestamp, enc)))
+    // MSH-8 Security (empty by default)
+    fields.push(Field.empty())
+    // MSH-9 Message Type (`code`, `code^trigger`, or `code^trigger^structure`)
+    let msg_comps: Vec<Component> = Vec.with_capacity<Component>(3u64)
+    msg_comps.push(Component.from_raw(escape_hl7(header.message_code, enc)))
+    if !header.trigger_event.is_empty() || !header.message_structure.is_empty() {
+        msg_comps.push(Component.from_raw(escape_hl7(header.trigger_event, enc)))
+    }
+    if !header.message_structure.is_empty() {
+        msg_comps.push(Component.from_raw(escape_hl7(header.message_structure, enc)))
+    }
+    let msg_reps: Vec<Repetition> = Vec.with_capacity<Repetition>(1u64)
+    msg_reps.push(Repetition { components: msg_comps })
+    fields.push(Field { repetitions: msg_reps })
+    // MSH-10 Control ID
+    fields.push(Field.from_raw(escape_hl7(header.control_id, enc)))
+    // MSH-11 Processing ID
+    fields.push(Field.from_raw(escape_hl7(header.processing_id, enc)))
+    // MSH-12 Version ID
+    fields.push(Field.from_raw(escape_hl7(header.version_id, enc)))
+
+    Segment { id: [77u8, 83u8, 72u8], fields }
+}
+
+/// Create a new `MessageBuilder` initialized with an `MSH` segment using custom `EncodingChars`.
+pub fn MessageBuilder.new_msh_with_encoding(enc: EncodingChars, header: MshHeader) -> MessageBuilder {
+    let segs: Vec<Segment> = Vec.with_capacity<Segment>(4u64)
+    segs.push(make_msh_segment(enc, header))
+    MessageBuilder { encoding: enc, segments: segs, current_seg: 0u64 }
+}
+
+/// Create a new `MessageBuilder` initialized with a standard `MSH|^~\&|...` segment.
+@inline
+pub fn MessageBuilder.new_msh(header: MshHeader) -> MessageBuilder {
+    MessageBuilder.new_msh_with_encoding(EncodingChars.standard(), header)
+}
+
+/// Append a new segment with 3-character ID `seg_id` (e.g. `"PID"`, `"PV1"`, `"OBR"`, `"OBX"`),
+/// make it the active segment for subsequent `set_*` calls, and return its 0-based index.
+pub fn MessageBuilder.add_segment(mut b: MessageBuilder, seg_id: str) -> u64 fails { Hl7Error } {
+    let bytes: [u8] = seg_id
+    if bytes.len() != 3u64 { fail .InvalidSegmentId { at: 0u64 } }
+    let id: [u8; 3] = [bytes[0u64], bytes[1u64], bytes[2u64]]
+    if !is_valid_segment_id(id) { fail .InvalidSegmentId { at: 0u64 } }
+
+    let idx: u64 = b.segments.len()
+    b.segments.push(Segment { id, fields: Vec.new<Field>() })
+    b.current_seg = idx
+    idx
+}
+
+/// Append an existing pre-constructed `Segment` and make it the active segment.
+pub fn MessageBuilder.add_raw_segment(mut b: MessageBuilder, seg: Segment) {
+    let idx: u64 = b.segments.len()
+    b.segments.push(seg.clone())
+    b.current_seg = idx
+}
+
+/// Switch the active segment targeted by `set_field` / `set_component` to 0-based index `seg_index`.
+pub fn MessageBuilder.select_segment(mut b: MessageBuilder, seg_index: u64) {
+    if seg_index < b.segments.len() {
+        b.current_seg = seg_index
+    }
+}
+
+priv fn ensure_subcomponent_slot(
+    mut seg: Segment,
+    field_1based: u64,
+    rep_1based: u64,
+    comp_1based: u64,
+    sub_1based: u64,
+    raw_value: str,
+) {
+    if field_1based == 0u64 || rep_1based == 0u64 || comp_1based == 0u64 || sub_1based == 0u64 {
+        return
+    }
+    let f_idx: u64 = field_1based - 1u64
+    let r_idx: u64 = rep_1based - 1u64
+    let c_idx: u64 = comp_1based - 1u64
+    let s_idx: u64 = sub_1based - 1u64
+
+    while seg.fields.len() <= f_idx {
+        seg.fields.push(Field.empty())
+    }
+    while seg.fields[f_idx].repetitions.len() <= r_idx {
+        seg.fields[f_idx].repetitions.push(Repetition.empty())
+    }
+    while seg.fields[f_idx].repetitions[r_idx].components.len() <= c_idx {
+        seg.fields[f_idx].repetitions[r_idx].components.push(Component.empty())
+    }
+    while seg.fields[f_idx].repetitions[r_idx].components[c_idx].subcomponents.len() <= s_idx {
+        seg.fields[f_idx].repetitions[r_idx].components[c_idx].subcomponents.push(Subcomponent.new(""))
+    }
+    seg.fields[f_idx].repetitions[r_idx].components[c_idx].subcomponents[s_idx] = Subcomponent { raw: raw_value.clone() }
+}
+
+/// Set 1-based field `field_idx` on the active segment with automatic HL7 delimiter escaping.
+/// Does not modify `MSH-1`/`MSH-2` encoding declarations.
+pub fn MessageBuilder.set_field(mut b: MessageBuilder, field_idx: u64, value: str) {
+    if field_idx == 0u64 || b.current_seg >= b.segments.len() { return }
+    let idx: u64 = b.current_seg
+    if b.segments[idx].is_encoding_header() && (field_idx == 1u64 || field_idx == 2u64) { return }
+    let escaped: str = escape_hl7(value, b.encoding)
+    let f_idx: u64 = field_idx - 1u64
+    while b.segments[idx].fields.len() <= f_idx {
+        b.segments[idx].fields.push(Field.empty())
+    }
+    b.segments[idx].fields[f_idx] = Field.from_raw(escaped)
+}
+
+/// Set 1-based field `field_idx` on the active segment to the explicit HL7 delete/null value (`""`).
+pub fn MessageBuilder.set_field_null(mut b: MessageBuilder, field_idx: u64) {
+    if field_idx == 0u64 || b.current_seg >= b.segments.len() { return }
+    let idx: u64 = b.current_seg
+    if b.segments[idx].is_encoding_header() && (field_idx == 1u64 || field_idx == 2u64) { return }
+    let f_idx: u64 = field_idx - 1u64
+    while b.segments[idx].fields.len() <= f_idx {
+        b.segments[idx].fields.push(Field.empty())
+    }
+    b.segments[idx].fields[f_idx] = Field.explicit_null()
+}
+
+/// Parse and set a pre-formatted raw HL7 field value (preserving `~`, `^`, `&` hierarchy) on the active segment.
+pub fn MessageBuilder.set_field_raw(mut b: MessageBuilder, field_idx: u64, raw: str) {
+    if field_idx == 0u64 || b.current_seg >= b.segments.len() { return }
+    let idx: u64 = b.current_seg
+    if b.segments[idx].is_encoding_header() && (field_idx == 1u64 || field_idx == 2u64) { return }
+    let f_idx: u64 = field_idx - 1u64
+    while b.segments[idx].fields.len() <= f_idx {
+        b.segments[idx].fields.push(Field.empty())
+    }
+    let raw_bytes: [u8] = raw
+    b.segments[idx].fields[f_idx] = parse_field_bytes(raw_bytes, 0u64, raw_bytes.len(), b.encoding)
+}
+
+/// Set 1-based `(field_idx, comp_idx)` (repetition 1, subcomponent 1) on the active segment with automatic escaping.
+pub fn MessageBuilder.set_component(mut b: MessageBuilder, field_idx: u64, comp_idx: u64, value: str) {
+    b.set_subcomponent(field_idx, 1u64, comp_idx, 1u64, value)
+}
+
+/// Set 1-based `(field_idx, rep_idx, comp_idx)` (subcomponent 1) on the active segment with automatic escaping.
+pub fn MessageBuilder.set_rep_component(mut b: MessageBuilder, field_idx: u64, rep_idx: u64, comp_idx: u64, value: str) {
+    b.set_subcomponent(field_idx, rep_idx, comp_idx, 1u64, value)
+}
+
+/// Set 1-based `(field_idx, rep_idx, comp_idx, sub_idx)` on the active segment with automatic escaping.
+pub fn MessageBuilder.set_subcomponent(
+    mut b: MessageBuilder,
+    field_idx: u64,
+    rep_idx: u64,
+    comp_idx: u64,
+    sub_idx: u64,
+    value: str,
+) {
+    if field_idx == 0u64 || rep_idx == 0u64 || comp_idx == 0u64 || sub_idx == 0u64 { return }
+    if b.current_seg >= b.segments.len() { return }
+    let idx: u64 = b.current_seg
+    if b.segments[idx].is_encoding_header() && (field_idx == 1u64 || field_idx == 2u64) { return }
+    let escaped: str = escape_hl7(value, b.encoding)
+    ensure_subcomponent_slot(mut b.segments[idx], field_idx, rep_idx, comp_idx, sub_idx, escaped)
+}
+
+/// Build the constructed `Message` (cloning builder contents so the builder can be reused or inspected).
+pub fn MessageBuilder.build(b: MessageBuilder) -> Message {
+    Message {
+        encoding: b.encoding,
+        segments: b.segments.clone(),
+    }
+}
+
+/// Build and serialize the constructed message as canonical HL7 wire text with `line_ending`.
+@inline
+pub fn MessageBuilder.build_hl7(b: MessageBuilder, line_ending: LineEnding) -> str {
+    format_hl7(b.build(), line_ending)
+}
+
+/// Build and serialize the constructed message as a canonical `\r`-terminated MLLP frame (`0x0B ... 0x1C 0x0D`).
+@inline
+pub fn MessageBuilder.build_mllp(b: MessageBuilder) -> Vec<u8> {
+    format_mllp(b.build())
+}
+
+// --- RFC 8259 JSON Bridge via `std.json.Writer` ---
+
+priv fn byte_as_str(b: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    out.push_byte(b)
+    out.to_str() ?? ""
+}
+
+priv fn state_as_str(st: Hl7ValueState) -> str {
+    match st {
+        .Empty => "empty",
+        .ExplicitNull => "null",
+        .Present => "present",
+    }
+}
+
+priv fn write_json_encoding(mut w: std.json.Writer, enc: EncodingChars) {
+    w.begin_object()
+    w.field_str("field", byte_as_str(enc.field))
+    w.field_str("component", byte_as_str(enc.component))
+    w.field_str("repetition", byte_as_str(enc.repetition))
+    w.field_str("escape", byte_as_str(enc.escape))
+    w.field_str("subcomponent", byte_as_str(enc.subcomponent))
+    if enc.truncation is .Some(tr) {
+        w.field_str("truncation", byte_as_str(tr))
+    } else {
+        w.field_null("truncation")
+    }
+    w.end_object()
+}
+
+priv fn write_json_header(mut w: std.json.Writer, msg: Message) {
+    if (try msg.msh()).ok() is .Some(msh) {
+        w.begin_object()
+        w.field_str("sending_application", msh.sending_application)
+        w.field_str("sending_facility", msh.sending_facility)
+        w.field_str("receiving_application", msh.receiving_application)
+        w.field_str("receiving_facility", msh.receiving_facility)
+        w.field_str("timestamp", msh.timestamp_raw)
+        w.field_str("message_code", msh.message_type.message_code)
+        w.field_str("trigger_event", msh.message_type.trigger_event)
+        w.field_str("message_structure", msh.message_type.message_structure)
+        w.field_str("control_id", msh.message_control_id)
+        w.field_str("processing_id", msh.processing_id)
+        w.field_str("version_id", msh.version_id)
+        w.end_object()
+    } else {
+        w.null()
+    }
+}
+
+priv fn write_json_field(mut w: std.json.Writer, f: Field, field_1based: u64, is_hdr_enc: bool, enc: EncodingChars) {
+    w.begin_object()
+    w.field_u64("index", field_1based)
+
+    if is_hdr_enc {
+        let lit: str = f.first_raw()
+        w.field_str("raw", lit)
+        w.field_str("value", lit)
+        w.field_str("state", "present")
+        w.end_object()
+        return
+    }
+
+    let raw: str = format_field(f, enc)
+    let st: Hl7ValueState = f.state()
+    w.field_str("raw", raw)
+    w.field_str("state", state_as_str(st))
+    match st {
+        .Empty => w.field_str("value", ""),
+        .ExplicitNull => w.field_null("value"),
+        .Present => {
+            if f.is_scalar() {
+                w.field_str("value", f.first_unescaped(enc))
+            } else {
+                w.field_str("value", raw)
+            }
+        },
+    }
+
+    w.key("repetitions")
+    w.begin_array()
+    for ri in 0u64..f.repetitions.len() {
+        if f.repetitions.get_view(ri) is .Some(rep) {
+            w.begin_array()
+            for ci in 0u64..rep.components.len() {
+                if rep.components.get_view(ci) is .Some(comp) {
+                    w.begin_array()
+                    for si in 0u64..comp.subcomponents.len() {
+                        if comp.subcomponents.get_view(si) is .Some(sub) {
+                            if sub.is_explicit_null() {
+                                w.null()
+                            } else {
+                                w.str(sub.unescaped(enc))
+                            }
+                        }
+                    }
+                    w.end_array()
+                }
+            }
+            w.end_array()
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Serialize an HL7 v2.x `Message` to compact RFC 8259 JSON via `std.json.Writer`.
+///
+/// Emits `encoding`, `header` (parsed `MSH` summary or `null`), and `segments` (with 1-based field
+/// indices, raw wire text, unescaped scalar `value` / JSON `null` for HL7 explicit `""` deletes,
+/// three-state `state`, and nested `repetitions` -> components -> subcomponents).
+pub fn to_json(msg: Message) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+
+    w.key("encoding")
+    write_json_encoding(mut w, msg.encoding)
+
+    w.key("header")
+    write_json_header(mut w, msg)
+
+    w.key("segments")
+    w.begin_array()
+    let file_enc: EncodingChars = msg.encoding
+    let batch_enc: EncodingChars = msg.encoding
+    let msg_enc: EncodingChars = msg.encoding
+    for i in 0u64..msg.segments.len() {
+        if msg.segments.get_view(i) is .Some(seg) {
+            let seg_enc: EncodingChars = msg_enc
+            if seg.is_encoding_header() {
+                let s1: str = if seg.fields.get_view(0u64) is .Some(f1) { f1.first_raw() } else { "" }
+                let s2: str = if seg.fields.get_view(1u64) is .Some(f2) { f2.first_raw() } else { "" }
+                let b1: [u8] = s1
+                let b2: [u8] = s2
+                if b1.len() == 1u64 && (b2.len() == 4u64 || b2.len() == 5u64) {
+                    let hdr_enc: EncodingChars = EncodingChars {
+                        field: b1[0u64],
+                        component: b2[0u64],
+                        repetition: b2[1u64],
+                        escape: b2[2u64],
+                        subcomponent: b2[3u64],
+                        truncation: if b2.len() == 5u64 { .Some(b2[4u64]) } else { .None },
+                    }
+                    if seg.is_id("FHS") {
+                        file_enc = hdr_enc
+                        batch_enc = hdr_enc
+                        msg_enc = hdr_enc
+                    } else if seg.is_id("BHS") {
+                        batch_enc = hdr_enc
+                        msg_enc = hdr_enc
+                    } else {
+                        msg_enc = hdr_enc
+                    }
+                    seg_enc = hdr_enc
+                }
+            } else if seg.is_id("FTS") {
+                seg_enc = file_enc
+            } else if seg.is_id("BTS") {
+                seg_enc = batch_enc
+            }
+            w.begin_object()
+            w.field_str("id", seg.id_str())
+            w.key("fields")
+            w.begin_array()
+            for fi in 0u64..seg.fields.len() {
+                if seg.fields.get_view(fi) is .Some(f) {
+                    let f_num: u64 = fi + 1u64
+                    let is_hdr_enc: bool = seg.is_encoding_header() && (f_num == 1u64 || f_num == 2u64)
+                    write_json_field(mut w, f, f_num, is_hdr_enc, seg_enc)
+                }
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
