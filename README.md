@@ -1,5 +1,9 @@
 # `hl7_v2`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/hl7-v2@v0.1.0 --name hl7_v2` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` **HL7 v2.x Clinical Healthcare Engine (v2.3 / v2.5.1 / v2.7 / v2.8)** and **MLLP Wire Framing** library.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, **0 external dependencies** (Blood `std` only, including `std.json.Writer`).
@@ -137,6 +141,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `hl7-parser` 0.3.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`6410315188055394355`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 91-hl7-v2 Benchmark Workload (HL7 v2.5.1 Clinical Message Parse, Hierarchical AST & Escape Decode)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.599 ms/call | 2.551 ms/call | **Blood 1.60× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1896 KiB | 2412 KiB | -21% |
+| **Native ELF binary** (stripped release) | 162.5 KiB | 322.7 KiB | -50% |
+| **Release build time** (cold) | 2.1s | 5.8s | 2.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 3.089 ms/call | 3.114 ms/call | **Blood 1.01× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 36.7 KiB / **14.3 KiB** | 54.8 KiB / 21.6 KiB | -34% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 26.0 KiB / **12.3 KiB** | 41.5 KiB / 18.8 KiB | -34% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0` (0.95s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.60× faster natively** (`1.599 ms` vs `2.551 ms`) and **Blood is 1.01× faster in WASM32** (-34% `Oz` gz), with `0 unsafe`, `caps: []`, -50% native ELF, and -21% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
