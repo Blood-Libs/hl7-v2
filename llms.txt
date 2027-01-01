@@ -1,0 +1,30 @@
+# hl7-v2 (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) HL7 v2.x clinical healthcare message parser, escape codec, typed segment accessors, ACK generator, builder, and JSON bridge
+
+- Version: v0.1.0
+- Package name: hl7_v2
+- Install: `blood pkg add github:Blood-Libs/hl7-v2@v0.1.0 --name hl7_v2`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/hl7-v2
+- Docs: https://blood-libs.github.io/hl7-v2/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.599 ms vs Rust 2.551 ms (1.60x Rust/Blood)
+- WASM32: Blood 3.089 ms vs Rust 3.114 ms
+- Native ELF: Blood 162.5 KiB vs Rust 322.7 KiB (-50%)
+- Peak RSS: Blood 1896 KiB vs Rust 2412 KiB (-21%)
+
+## Modules (9 source files, 5194 LOC, 43 pub fn)
+- `ack.blood` (204 LOC, 3 pub fn, 2 pub types)
+- `ast.blood` (657 LOC, 1 pub fn, 8 pub types)
+- `builder.blood` (409 LOC, 1 pub fn, 2 pub types)
+- `encoding.blood` (676 LOC, 9 pub fn, 2 pub types)
+- `error.blood` (56 LOC, 0 pub fn, 1 pub types)
+- `mllp.blood` (302 LOC, 7 pub fn, 6 pub types)
+- `parser.blood` (395 LOC, 8 pub fn, 2 pub types)
+- `segments.blood` (1051 LOC, 3 pub fn, 16 pub types)
+- `serializer.blood` (212 LOC, 11 pub fn, 1 pub types)
