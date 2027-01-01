@@ -28,3 +28,6 @@
 - `parser.blood` (395 LOC, 8 pub fn, 2 pub types)
 - `segments.blood` (1051 LOC, 3 pub fn, 16 pub types)
 - `serializer.blood` (212 LOC, 11 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
